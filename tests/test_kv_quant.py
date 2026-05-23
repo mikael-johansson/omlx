@@ -186,3 +186,64 @@ class TestAttentionDispatchRouting:
     def test_regular_kvcache_has_no_bits_attribute(self):
         c = _fresh_kvcache_with_data(50)
         assert not hasattr(c, "bits")
+
+
+class TestQuantizedKVCacheBatchPassthroughs:
+    """Importing omlx.scheduler must install batch-method passthroughs on
+    QuantizedKVCache so BatchGenerator._merge_caches doesn't crash with
+    'does not yet support batching with history'. Same pattern as the
+    existing ChunkedKVCache patch."""
+
+    def setup_method(self):
+        import omlx.scheduler  # noqa: F401  triggers monkey-patch
+
+    def test_merge_passthrough_b1(self):
+        c = _fresh_kvcache_with_data(50)
+        qc = c.to_quantized(group_size=64, bits=8)
+        merged = QuantizedKVCache.merge([qc])
+        assert merged is qc
+
+    def test_merge_raises_for_b_gt_1(self):
+        c1 = _fresh_kvcache_with_data(50)
+        c2 = _fresh_kvcache_with_data(50)
+        qc1, qc2 = c1.to_quantized(group_size=64, bits=8), c2.to_quantized(group_size=64, bits=8)
+        with pytest.raises(NotImplementedError, match="batch_size > 1"):
+            QuantizedKVCache.merge([qc1, qc2])
+
+    def test_filter_b1_is_noop(self):
+        c = _fresh_kvcache_with_data(50)
+        qc = c.to_quantized(group_size=64, bits=8)
+        keys_before = qc.keys
+        qc.filter([0])
+        # filter(keep=[0]) for B=1 is a no-op
+        assert qc.keys is keys_before
+        assert qc.offset == 50
+
+    def test_filter_empty_clears_state(self):
+        c = _fresh_kvcache_with_data(50)
+        qc = c.to_quantized(group_size=64, bits=8)
+        qc.filter([])
+        assert qc.keys is None
+        assert qc.offset == 0
+
+    def test_filter_b_gt_1_raises(self):
+        c = _fresh_kvcache_with_data(50)
+        qc = c.to_quantized(group_size=64, bits=8)
+        with pytest.raises(NotImplementedError, match="batch_size=2"):
+            qc.filter([0, 1])
+
+    def test_extract_returns_self(self):
+        c = _fresh_kvcache_with_data(50)
+        qc = c.to_quantized(group_size=64, bits=8)
+        assert qc.extract(0) is qc
+
+    def test_size_returns_offset(self):
+        c = _fresh_kvcache_with_data(123)
+        qc = c.to_quantized(group_size=64, bits=8)
+        assert qc.size() == 123
+
+    def test_extend_empty_to_empty(self):
+        qc1 = QuantizedKVCache(group_size=64, bits=8)
+        qc2 = QuantizedKVCache(group_size=64, bits=8)
+        qc1.extend(qc2)
+        assert qc1.empty()

@@ -386,6 +386,111 @@ except ImportError:
     pass
 
 
+# Monkey-patch QuantizedKVCache: same problem as ChunkedKVCache above —
+# mlx_lm's QuantizedKVCache lacks `merge`/`filter`/`extract`/`extend`/`size`
+# so any request whose KVCache layers were converted to QuantizedKVCache by
+# our prefill-chunk hook (model_settings.kv_bits set) crashes when
+# BatchGenerator.insert calls _merge_caches with
+# `<QuantizedKVCache> does not yet support batching with history`.
+#
+# Continuous batching across requests with quantized history is unimplemented
+# upstream (mlx-lm's CLI generate() avoids batching entirely when kv_bits is
+# set). This patch installs batch=1 pass-throughs so single-request and
+# serialized workloads work; B>1 raises a clear NotImplementedError instead
+# of mlx-lm's cryptic "does not yet support batching with history" message.
+try:
+    from mlx_lm.models.cache import QuantizedKVCache as _QKVCache
+
+    _qkvcache_methods_skipped: list[str] = []
+
+    if not hasattr(_QKVCache, "merge"):
+        @classmethod
+        def _qkvcache_merge_passthrough(cls, caches):
+            if len(caches) == 1:
+                return caches[0]
+            raise NotImplementedError(
+                "QuantizedKVCache.merge for batch_size > 1 is not implemented. "
+                "kv_bits is currently a single-request feature; serialize "
+                "concurrent requests or disable kv_bits to batch them."
+            )
+
+        _QKVCache.merge = _qkvcache_merge_passthrough
+    else:
+        _qkvcache_methods_skipped.append("merge")
+
+    if not hasattr(_QKVCache, "filter"):
+        def _qkvcache_filter_passthrough(self, batch_indices):
+            try:
+                n = len(batch_indices)
+            except TypeError:
+                n = int(getattr(batch_indices, "shape", (0,))[0] or 0)
+            if n == 0:
+                self.keys = None
+                self.values = None
+                self.offset = 0
+                return
+            if n == 1:
+                return
+            raise NotImplementedError(
+                f"QuantizedKVCache.filter with batch_size={n} > 1 is not "
+                "implemented."
+            )
+
+        _QKVCache.filter = _qkvcache_filter_passthrough
+    else:
+        _qkvcache_methods_skipped.append("filter")
+
+    if not hasattr(_QKVCache, "extract"):
+        def _qkvcache_extract_passthrough(self, idx):
+            return self
+
+        _QKVCache.extract = _qkvcache_extract_passthrough
+    else:
+        _qkvcache_methods_skipped.append("extract")
+
+    # size() must use __dict__ rather than hasattr() because the parent
+    # _BaseCache.size() returns 0 by default, so hasattr() is always True
+    # but inheriting that gives a wrong answer (BatchGenerator orders
+    # requests by prompt length + cache size, so size=0 corrupts ordering
+    # under concurrency).
+    if "size" not in _QKVCache.__dict__:
+        def _qkvcache_size(self):
+            return self.offset
+
+        _QKVCache.size = _qkvcache_size
+    else:
+        _qkvcache_methods_skipped.append("size")
+
+    if not hasattr(_QKVCache, "extend"):
+        def _qkvcache_extend_passthrough(self, other):
+            if other is None or other.empty():
+                return
+            if self.empty():
+                self.keys = other.keys
+                self.values = other.values
+                self.offset = other.offset
+                self.group_size = other.group_size
+                self.bits = other.bits
+                return
+            raise NotImplementedError(
+                "QuantizedKVCache.extend across non-empty caches is not "
+                "supported."
+            )
+
+        _QKVCache.extend = _qkvcache_extend_passthrough
+    else:
+        _qkvcache_methods_skipped.append("extend")
+
+    if _qkvcache_methods_skipped:
+        logger.info(
+            "QuantizedKVCache patch: methods already present upstream, "
+            "skipped: %s",
+            ", ".join(_qkvcache_methods_skipped),
+        )
+except ImportError:
+    pass
+
+
 # ---------------------------------------------------------------------------
 # Monkey-patch PromptProcessingBatch.prompt to set mRoPE deltas before the
 # prompt processing loop.  Without this, batched VLM prompt processing
