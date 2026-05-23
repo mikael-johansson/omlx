@@ -8,6 +8,7 @@ real-time progress reporting via SSE events.
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -25,6 +26,12 @@ except ImportError:
     HAS_MLX = False
 
 logger = logging.getLogger(__name__)
+
+# Memory-diagnostic mode: set OMLX_KV_DIAG=1 to capture extra memory
+# snapshots during single-request benchmarks (A0/A1/A2 + prefill_peak +
+# total_peak). Used to isolate transient concat-spike during prefill from
+# persistent overhead in the active cache. See PLAN.md §1.5.
+_KV_DIAG = os.environ.get("OMLX_KV_DIAG") not in (None, "", "0", "false", "False")
 
 # Module-level storage for active benchmark runs
 _benchmark_runs: dict[str, "BenchmarkRun"] = {}
@@ -187,6 +194,14 @@ async def _run_single_test(
     except Exception:
         pass
 
+    # Diagnostic: capture active memory before stream_generate (A0). With
+    # OMLX_KV_DIAG=1 we also capture active+peak at first-token boundary
+    # (A1, prefill_peak) and at end-of-generation (A2, tg_peak) to isolate
+    # transient concat-spike (peak − A1) from persistent overhead (A1 − A0).
+    diag_a0 = mx.get_active_memory() if _KV_DIAG else 0
+    diag_a1 = 0
+    diag_prefill_peak = 0
+
     start_time = time.perf_counter()
     first_token_time = None
     last_output = None
@@ -203,6 +218,14 @@ async def _run_single_test(
         # protocol tokens that don't yield visible new_text.
         if first_token_time is None and output.completion_tokens > prev_completion_tokens:
             first_token_time = time.perf_counter()
+            if _KV_DIAG:
+                # Capture prefill-only snapshot before tg starts adding to peak.
+                try:
+                    diag_prefill_peak = mx.get_peak_memory()
+                    diag_a1 = mx.get_active_memory()
+                    mx.reset_peak_memory()
+                except Exception:
+                    pass
         prev_completion_tokens = output.completion_tokens
         last_output = output
 
@@ -211,11 +234,30 @@ async def _run_single_test(
     if first_token_time is None:
         first_token_time = end_time
 
-    # Get peak memory
+    # Get peak memory. With OMLX_KV_DIAG, peak below is tg-only (we reset
+    # at first-token); total peak = max(prefill_peak, tg_peak).
     try:
         peak_memory = mx.get_peak_memory()
     except Exception:
         peak_memory = 0
+
+    diag_a2 = mx.get_active_memory() if _KV_DIAG else 0
+    diag_tg_peak = peak_memory if _KV_DIAG else 0
+    if _KV_DIAG:
+        # Make peak_memory the end-to-end peak so downstream consumers
+        # (Peak Mem column in bench output) keep matching the non-diag run.
+        peak_memory = max(diag_prefill_peak, diag_tg_peak)
+        gb = 1024 ** 3
+        logger.info(
+            "KV_DIAG pp%-6d  A0=%.2f GB  A1=%.2f GB  A2=%.2f GB  "
+            "P_prefill=%.2f GB  P_tg=%.2f GB  P_total=%.2f GB  "
+            "  ΔA(prefill)=%.2f GB  spike(P-A1)=%.2f GB",
+            pp_len,
+            diag_a0 / gb, diag_a1 / gb, diag_a2 / gb,
+            diag_prefill_peak / gb, diag_tg_peak / gb, peak_memory / gb,
+            (diag_a1 - diag_a0) / gb,
+            (diag_prefill_peak - diag_a1) / gb,
+        )
 
     prompt_tokens = last_output.prompt_tokens if last_output else 0
     completion_tokens = last_output.completion_tokens if last_output else 0
@@ -227,7 +269,7 @@ async def _run_single_test(
             f"(expected 0). Results may not reflect true prefill performance."
         )
 
-    return _compute_single_metrics(
+    metrics = _compute_single_metrics(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         start_time=start_time,
@@ -236,6 +278,13 @@ async def _run_single_test(
         peak_memory=peak_memory,
         cached_tokens=cached_tokens,
     )
+    if _KV_DIAG:
+        metrics["diag_active_pre_bytes"] = diag_a0
+        metrics["diag_active_post_prefill_bytes"] = diag_a1
+        metrics["diag_active_post_tg_bytes"] = diag_a2
+        metrics["diag_prefill_peak_bytes"] = diag_prefill_peak
+        metrics["diag_tg_peak_bytes"] = diag_tg_peak
+    return metrics
 
 
 async def _run_batch_test(

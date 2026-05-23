@@ -264,6 +264,19 @@ class BatchedEngine(BaseEngine):
                 tq_bits = float(getattr(self._model_settings, "turboquant_kv_bits", 4))
                 logger.info(f"TurboQuant KV cache enabled: {tq_bits} bits")
 
+        # Pre-allocating KV cache: replaces mlx-lm's step-256 concat-grow with
+        # one allocation up front. Eliminates the ~2x transient peak during
+        # prefill (see PLAN.md §1.3). Applied at engine startup once; the
+        # patch on the mlx-lm cache classes persists for the process.
+        if self._model_settings is not None:
+            prealloc_tokens = getattr(
+                self._model_settings, "kv_prealloc_tokens", None
+            )
+            if prealloc_tokens:
+                from ..patches.kvcache_prealloc import apply_kvcache_prealloc_patch
+
+                apply_kvcache_prealloc_patch(int(prealloc_tokens))
+
         # Create engine config (copy to avoid mutating the shared instance)
         scheduler_config = (
             copy.copy(self._scheduler_config)

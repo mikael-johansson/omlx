@@ -124,6 +124,16 @@ class ModelSettings:
     turboquant_kv_bits: float = 4  # 2, 2.5, 3, 3.5, 4, 6, 8
     turboquant_skip_last: bool = True  # Skip last KVCache layer (prevents corruption on sensitive models)
 
+    # Pre-allocating KV cache (eliminates concat-grow spike).
+    # mlx-lm's KVCache/BatchKVCache grow in step=256 increments via
+    # mx.concatenate, producing a ~2x transient peak above the steady-state
+    # cache size on every grow event (verified empirically at +8 GB on
+    # pp65536, Qwen3.6-27B). Setting this to a positive int (e.g. the target
+    # max context) pre-allocates the full buffer on first update_and_fetch;
+    # all subsequent writes are in-place with no spike. None = original
+    # step-256 growth. See PLAN.md §1-2.
+    kv_prealloc_tokens: Optional[int] = None
+
     # SpecPrefill (experimental: attention-based sparse prefill for MoE models)
     specprefill_enabled: bool = False
     specprefill_draft_model: Optional[str] = None  # Path to draft model (must share tokenizer)
