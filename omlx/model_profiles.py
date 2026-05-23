@@ -67,6 +67,8 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "specprefill_keep_pct",
     "specprefill_threshold",
     "index_cache_freq",
+    "kv_prealloc_tokens",
+    "prefill_step_size",
 )
 
 # Excluded — never stored in a profile or template.

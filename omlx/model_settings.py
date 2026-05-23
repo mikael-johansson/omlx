@@ -126,13 +126,23 @@ class ModelSettings:
 
     # Pre-allocating KV cache (eliminates concat-grow spike).
     # mlx-lm's KVCache/BatchKVCache grow in step=256 increments via
-    # mx.concatenate, producing a ~2x transient peak above the steady-state
-    # cache size on every grow event (verified empirically at +8 GB on
-    # pp65536, Qwen3.6-27B). Setting this to a positive int (e.g. the target
-    # max context) pre-allocates the full buffer on first update_and_fetch;
-    # all subsequent writes are in-place with no spike. None = original
-    # step-256 growth. See PLAN.md §1-2.
+    # mx.concatenate, producing a ~1 GB transient peak above the steady-state
+    # cache size on the last large grow event. Setting this to a positive int
+    # (e.g. the target max context) pre-allocates the full buffer on first
+    # update_and_fetch; all subsequent writes are in-place with no spike.
+    # NOTE: empirically this saves ~1 GB but costs (target × 64 KB) upfront —
+    # only set when the request actually needs near-target context. See
+    # PLAN.md §1 for the analysis. None = original step-256 growth.
     kv_prealloc_tokens: Optional[int] = None
+
+    # Per-step prefill chunk size (passed to SchedulerConfig.prefill_step_size).
+    # The chunked prefill path materializes an attention-compute intermediate
+    # roughly (chunk × ctx × num_heads × dtype_bytes) per layer. At the default
+    # 2048 with Qwen3.6-27B (24 heads, bf16) this is ~96 KB/tok-of-ctx — the
+    # dominant memory term during prefill at long context. Reducing to 512 or
+    # 256 cuts this 4-8x at the cost of ~10-20% prefill throughput. See
+    # PLAN.md §1.3. None = SchedulerConfig default (2048).
+    prefill_step_size: Optional[int] = None
 
     # SpecPrefill (experimental: attention-based sparse prefill for MoE models)
     specprefill_enabled: bool = False

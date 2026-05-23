@@ -286,6 +286,21 @@ class BatchedEngine(BaseEngine):
         scheduler_config.model_name = (
             self._model_name
         )  # Ensure cache isolation per model
+
+        # Per-model prefill chunk size override. The chunked prefill path
+        # materializes a (chunk × ctx × heads × dtype) intermediate per
+        # attention layer; reducing chunk size cuts this proportionally at
+        # the cost of some prefill throughput. See PLAN.md §1.3.
+        if self._model_settings is not None:
+            prefill_step = getattr(
+                self._model_settings, "prefill_step_size", None
+            )
+            if prefill_step:
+                scheduler_config.prefill_step_size = int(prefill_step)
+                logger.info(
+                    f"prefill_step_size override: {scheduler_config.prefill_step_size} "
+                    f"(default 2048)"
+                )
         engine_config = EngineConfig(
             model_name=self._model_name,
             scheduler_config=scheduler_config,
