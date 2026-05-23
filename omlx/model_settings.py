@@ -144,6 +144,19 @@ class ModelSettings:
     # PLAN.md §1.3. None = SchedulerConfig default (2048).
     prefill_step_size: Optional[int] = None
 
+    # KV cache quantization (mlx-lm built-in QuantizedKVCache).
+    # When kv_bits is 8 or 4, prefill-chunk and decode hooks call mlx-lm's
+    # maybe_quantize_kv_cache on the prompt_cache: every full-attention layer's
+    # KVCache is converted in-place to QuantizedKVCache once its offset crosses
+    # quantized_kv_start. ArraysCache / RotatingKVCache / BatchKVCache layers
+    # lack to_quantized() and are left alone. Attention dispatches to
+    # quantized_scaled_dot_product_attention automatically when cache.bits is
+    # set, so no other hooks are needed. Compatible with MTP (the separate
+    # mtp_cache remains regular KVCache). See PLAN.md §3.
+    kv_bits: Optional[int] = None  # 8 or 4; None = bf16 cache (default)
+    kv_group_size: int = 64
+    quantized_kv_start: int = 0  # convert from token N onward (0 = from start)
+
     # SpecPrefill (experimental: attention-based sparse prefill for MoE models)
     specprefill_enabled: bool = False
     specprefill_draft_model: Optional[str] = None  # Path to draft model (must share tokenizer)

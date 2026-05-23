@@ -1551,6 +1551,44 @@ class Scheduler:
     # External prefill (composition pattern — replaces _process_prompts)
     # ------------------------------------------------------------------
 
+    def _maybe_quantize_kv_cache(self, prompt_cache: list[Any]) -> None:
+        """Convert plain ``KVCache`` layers to ``QuantizedKVCache`` once
+        their offset crosses ``self._quantized_kv_start``.
+
+        No-op unless ``self._kv_bits`` has been set by the engine startup
+        path (``engine/batched.py``) from ``model_settings.kv_bits``.
+
+        Mirrors the call site in mlx-lm's ``generate.py`` after each prefill
+        chunk, but uses a **strict** ``type(c) is KVCache`` check rather
+        than mlx-lm's looser ``hasattr(c, "to_quantized")``. The looser check
+        is unsafe: ``RotatingKVCache.to_quantized`` is an NYI stub that
+        raises ``NotImplementedError``, so passing a cache list containing
+        rotating layers (sliding-window models) through mlx-lm's helper
+        crashes mid-prefill. ``ArraysCache``, ``RotatingKVCache``,
+        ``BatchKVCache``, and already-converted ``QuantizedKVCache`` layers
+        are all skipped — which is exactly what we want for hybrid models
+        like Qwen3.6.
+
+        After conversion, subsequent decode tokens flow into the quantized
+        cache via its own ``update_and_fetch`` (quantize-on-store), and the
+        attention path dispatches to ``quantized_scaled_dot_product_attention``
+        because ``hasattr(cache, "bits")`` is now True.
+        """
+        kv_bits = getattr(self, "_kv_bits", None)
+        if kv_bits is None:
+            return
+        try:
+            from mlx_lm.models.cache import KVCache
+        except ImportError:
+            return
+        start = getattr(self, "_quantized_kv_start", 0)
+        group_size = getattr(self, "_kv_group_size", 64)
+        for e, c in enumerate(prompt_cache):
+            if type(c) is KVCache and c.offset >= start:
+                prompt_cache[e] = c.to_quantized(
+                    group_size=group_size, bits=kv_bits
+                )
+
     def _apply_turboquant_kv_empty(self, prompt_cache: list[Any]) -> None:
         """Replace KVCache with empty TurboQuantKVCache before prefill.
 
@@ -1780,6 +1818,9 @@ class Scheduler:
 
             self.model(input_arr[:, :n_to_process], cache=prompt_cache, **model_kwargs)
             mx.eval([c.state for c in prompt_cache])
+            # KV quantization hook — mirrors mlx-lm generate.py's pattern of
+            # calling maybe_quantize_kv_cache after each prefill chunk.
+            self._maybe_quantize_kv_cache(prompt_cache)
 
             input_arr = input_arr[:, n_to_process:]
             if embeds_array is not None:
@@ -1956,6 +1997,9 @@ class Scheduler:
         state.tokens_remaining = state.tokens_remaining[:, n:]
         self.model(chunk, cache=state.cache)
         mx.eval([c.state for c in state.cache])
+        # Convert KVCache layers to QuantizedKVCache once their offset crosses
+        # quantized_kv_start (only when kv_bits is set on the scheduler).
+        self._maybe_quantize_kv_cache(state.cache)
         state.tokens_processed += n
 
         # Boundary snapshot

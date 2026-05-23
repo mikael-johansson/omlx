@@ -326,6 +326,33 @@ class BatchedEngine(BaseEngine):
                     self._model_settings, "turboquant_skip_last", True
                 )
 
+        # mlx-lm QuantizedKVCache: propagate kv_bits + group_size + start to
+        # the scheduler so it can convert KVCache layers after each prefill
+        # chunk. Compatible with MTP (the separate mtp_cache stays regular
+        # KVCache; only the main prompt_cache gets quantized).
+        if self._model_settings is not None:
+            kv_bits = getattr(self._model_settings, "kv_bits", None)
+            if kv_bits:
+                kv_bits_int = int(kv_bits)
+                if kv_bits_int not in (2, 4, 8):
+                    logger.warning(
+                        f"kv_bits={kv_bits_int} is unusual; mlx-lm typically "
+                        f"uses 2/4/8 bit quantization"
+                    )
+                self._engine.engine.scheduler._kv_bits = kv_bits_int
+                self._engine.engine.scheduler._kv_group_size = int(
+                    getattr(self._model_settings, "kv_group_size", 64)
+                )
+                self._engine.engine.scheduler._quantized_kv_start = int(
+                    getattr(self._model_settings, "quantized_kv_start", 0)
+                )
+                logger.info(
+                    f"KV cache quantization enabled: "
+                    f"kv_bits={kv_bits_int}, "
+                    f"kv_group_size={self._engine.engine.scheduler._kv_group_size}, "
+                    f"quantized_kv_start={self._engine.engine.scheduler._quantized_kv_start}"
+                )
+
         # SpecPrefill: load draft model and pass to scheduler
         if self._model_settings is not None:
             specprefill_draft = getattr(

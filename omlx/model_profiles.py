@@ -69,6 +69,9 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "index_cache_freq",
     "kv_prealloc_tokens",
     "prefill_step_size",
+    "kv_bits",
+    "kv_group_size",
+    "quantized_kv_start",
 )
 
 # Excluded — never stored in a profile or template.
