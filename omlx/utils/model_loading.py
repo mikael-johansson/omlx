@@ -95,6 +95,19 @@ def maybe_apply_pre_load_patches(
 
     _patch_mlx_lm_load_config()
 
+    # Apply the tokenizer fallback patch unconditionally: it catches
+    # AttributeError/'max_position_embeddings' from AutoTokenizer.from_pretrained
+    # when transformers doesn't recognise the model type (e.g. nemotron-nas,
+    # deepseek_v4 pre-5.7.0).  The patch is idempotent and forward-compatible —
+    # when transformers gains native support, the inner try succeeds and the
+    # fallback never runs.
+    try:
+        from ..patches.deepseek_v4.tokenizer_patch import apply_tokenizer_patch
+
+        apply_tokenizer_patch()
+    except Exception as e:
+        logger.debug("Could not apply tokenizer fallback patch: %s", e)
+
     config_path = Path(model_name) / "config.json"
     if not config_path.exists():
         return
