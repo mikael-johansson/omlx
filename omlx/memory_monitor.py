@@ -822,11 +822,30 @@ def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
         num_layers = _cfg_get(config, "num_hidden_layers") or _cfg_get(
             config, "n_layer"
         )
-        num_kv_heads = (
-            _cfg_get(config, "num_key_value_heads")
-            or _cfg_get(config, "num_attention_heads")
-            or _cfg_get(config, "n_head")
-        )
+        num_kv_heads = _cfg_get(config, "num_key_value_heads")
+        if not num_kv_heads:
+            # nemotron-nas style: num_key_value_heads is null; KV heads are
+            # expressed per-layer as num_attention_heads // n_heads_in_group
+            # (the GQA group size) inside block_configs.  Scan the first active
+            # attention block to derive the global KV-head count.
+            block_cfgs = _cfg_get(config, "block_configs")
+            if block_cfgs and isinstance(block_cfgs, list):
+                num_q = _cfg_get(config, "num_attention_heads")
+                for bc in block_cfgs:
+                    attn = bc.get("attention") if isinstance(bc, dict) else None
+                    if not attn:
+                        continue
+                    if attn.get("no_op"):
+                        continue
+                    n_groups = attn.get("n_heads_in_group")
+                    if n_groups and num_q:
+                        num_kv_heads = num_q // n_groups
+                        break
+        if not num_kv_heads:
+            num_kv_heads = (
+                _cfg_get(config, "num_attention_heads")
+                or _cfg_get(config, "n_head")
+            )
         head_dim = _cfg_get(config, "head_dim")
         hidden_size = _cfg_get(config, "hidden_size") or _cfg_get(config, "n_embd")
 
