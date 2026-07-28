@@ -98,12 +98,20 @@ def _parse_force_tiled_env() -> bool | None:
 def _tiled_route_required(queries, keys) -> bool:
     """Decide tiled vs stock for a shape-matched prefill call (True = tiled).
 
-    The stock unfused fallback is faster wherever its score matrix fits
-    (issues #2155 / #2204), so take the tiled pass only when the unfused
-    transient would not fit under the guard ceiling — or when no headroom
-    info is available, keeping the memory-safe #2025 behavior."""
+    head_dim=256: the stock unfused fallback is faster wherever its score
+    matrix fits (issues #2155 / #2204), so take the tiled pass only when the
+    unfused transient would not fit under the guard ceiling — or when no
+    headroom info is available, keeping the memory-safe #2025 behavior.
+
+    head_dim=128: the MLX fused kernel is broken at long kv_len (falls back to
+    unfused internally). Unlike 256 there is no performance benefit to using
+    MLX's unfused path over our tiled kernel — they're both GEMMs. Always tile
+    to avoid the O(L^2) transient spike regardless of headroom."""
     if _FORCE_TILED is not None:
         return _FORCE_TILED
+    hd = queries.shape[-1]
+    if hd == 128:
+        return True  # fused fallback broken at this kv_len -> always tile
     try:
         provider = _HEADROOM_PROVIDER() if _HEADROOM_PROVIDER is not None else None
         if provider is None:
@@ -111,7 +119,7 @@ def _tiled_route_required(queries, keys) -> bool:
         headroom = provider()
         if headroom is None or headroom < 0:
             return True
-        batch, n_q, q_len, hd = queries.shape
+        batch, n_q, q_len, _ = queries.shape
         transient = estimate_unfused_sdpa_call_bytes(
             batch * n_q,
             q_len,
