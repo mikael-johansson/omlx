@@ -10123,27 +10123,54 @@ class Scheduler:
                 config, "n_layer"
             )
             num_kv_heads = _cfg_get(config, "num_key_value_heads")
+            logger.warning(
+                "[DBG _set_model_info] config type=%s, raw num_key_value_heads=%r",
+                type(config).__name__,
+                num_kv_heads,
+            )
             if not num_kv_heads:
                 # nemotron-nas style: num_key_value_heads is null; KV heads are
                 # expressed per-layer as num_attention_heads // n_heads_in_group
-                # (the GQA group size) inside block_configs.  Scan the first
-                # active attention block to derive the global KV-head count.
+                # (the GQA group size) inside block_configs.  Works for both
+                # dict configs (loaded from JSON) and dataclass ModelArgs objects
+                # (where block_configs items are BlockConfig dataclasses).
                 block_cfgs = _cfg_get(config, "block_configs")
+                logger.warning(
+                    "[DBG _set_model_info] block_cfgs type=%s, len=%s, first item type=%s",
+                    type(block_cfgs).__name__,
+                    len(block_cfgs) if block_cfgs else None,
+                    type(block_cfgs[0]).__name__ if block_cfgs else None,
+                )
                 if block_cfgs and isinstance(block_cfgs, list):
                     num_q = _cfg_get(config, "num_attention_heads")
                     for bc in block_cfgs:
-                        attn = bc.get("attention") if isinstance(bc, dict) else None
-                        if not attn or attn.get("no_op"):
+                        if isinstance(bc, dict):
+                            attn = bc.get("attention")
+                            no_op = attn.get("no_op") if attn else True
+                            n_groups = attn.get("n_heads_in_group") if attn else None
+                        else:
+                            attn = getattr(bc, "attention", None)
+                            no_op = getattr(attn, "no_op", True)
+                            n_groups = getattr(attn, "n_heads_in_group", None)
+                        if no_op or not n_groups or not num_q:
                             continue
-                        n_groups = attn.get("n_heads_in_group")
-                        if n_groups and num_q:
-                            num_kv_heads = num_q // n_groups
-                            break
+                        num_kv_heads = num_q // n_groups
+                        logger.warning(
+                            "[DBG _set_model_info] derived num_kv_heads=%d from "
+                            "block_configs (num_q=%d, n_heads_in_group=%d)",
+                            num_kv_heads, num_q, n_groups,
+                        )
+                        break
             if not num_kv_heads:
                 num_kv_heads = (
                     _cfg_get(config, "num_attention_heads")
                     or _cfg_get(config, "n_head")
                 )
+            logger.warning(
+                "[DBG _set_model_info] final num_kv_heads=%r, num_layers=%r",
+                num_kv_heads,
+                _cfg_get(config, "num_hidden_layers"),
+            )
             head_dim = _cfg_get(config, "head_dim")
             hidden_size = _cfg_get(config, "hidden_size") or _cfg_get(config, "n_embd")
 
