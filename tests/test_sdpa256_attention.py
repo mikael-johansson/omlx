@@ -101,9 +101,14 @@ def test_should_route_gate():
     # short kv -> keep the faster fallback
     qs, ks, _ = _qkv(2048, 4096)
     assert sdpa256._should_route(qs, ks, None, "causal", None) is False
-    # wrong head_dim
-    qh, kh, _ = _qkv(2048, 16384, head_dim=128)
-    assert sdpa256._should_route(qh, kh, None, "causal", None) is False
+    # head_dim=128 below its own min_kv_len -> passthrough; at or above -> routed
+    qh_short, kh_short, _ = _qkv(2048, 8192, head_dim=128)
+    assert sdpa256._should_route(qh_short, kh_short, None, "causal", None) is False
+    qh_long, kh_long, _ = _qkv(2048, 16384, head_dim=128)
+    assert sdpa256._should_route(qh_long, kh_long, None, "causal", None) is True
+    # unsupported head_dim -> passthrough
+    qh_bad, kh_bad, _ = _qkv(2048, 16384, head_dim=192)
+    assert sdpa256._should_route(qh_bad, kh_bad, None, "causal", None) is False
     # array mask / sinks -> passthrough
     assert sdpa256._should_route(q, k, None, mx.zeros((2048, 16384)), None) is False
     assert sdpa256._should_route(q, k, None, "causal", mx.zeros((4,))) is False
@@ -177,6 +182,7 @@ def test_patch_routes_256_and_passes_through_others(monkeypatch):
         from omlx import memory_monitor as mm
 
         mm._SDPA_TILED_PREFILL_HEAD_DIMS.pop(256, None)
+        mm._SDPA_TILED_PREFILL_HEAD_DIMS.pop(128, None)
 
 
 # --- estimator lockstep --------------------------------------------------

@@ -46,6 +46,13 @@ HEAD_DIM = 256
 # fallback's O(L^2) score matrix becomes a memory problem. Below this, the
 # fused-GEMM fallback is faster and fits comfortably. Tunable.
 _SDPA256_MIN_KV_LEN = 8192
+
+# head_dim=128 is in MLX's _SDPA_FULL_SUPPORTED_HEAD_DIMS but the fused Metal
+# kernel falls back to the unfused score-matrix path above ~24k tokens for
+# GQA configurations with a high Q/KV ratio (e.g. 64Q/8KV, observed on M5 Pro
+# with nemotron-nas). Engage the same tiled kernel for 128 only above this
+# higher threshold where the unfused transient is actually a problem.
+_SDPA128_MIN_KV_LEN = 16384
 # Decode-shaped multi-row calls (MTP verify: q_len = 1 + draft depth <= 9)
 # must not take this route: the per-KV-tile eval sync only amortizes over
 # prefill-sized q tiles, and at tiny q_len it costs O(kv_len/tile) sequential
@@ -104,12 +111,12 @@ def _tiled_route_required(queries, keys) -> bool:
         headroom = provider()
         if headroom is None or headroom < 0:
             return True
-        batch, n_q, q_len, _ = queries.shape
+        batch, n_q, q_len, hd = queries.shape
         transient = estimate_unfused_sdpa_call_bytes(
             batch * n_q,
             q_len,
             keys.shape[-2],
-            HEAD_DIM,
+            hd,
             score_dtype_size=queries.dtype.size,
         )
         return transient > headroom
@@ -197,9 +204,15 @@ def _should_route(queries, keys, cache, mask, sinks) -> bool:
     try:
         if queries.shape[-2] < _SDPA256_MIN_Q_LEN:  # decode / MTP verify
             return False
-        if queries.shape[-1] != HEAD_DIM:
-            return False
-        if keys.shape[-2] < _SDPA256_MIN_KV_LEN:
+        hd = queries.shape[-1]
+        kv_len = keys.shape[-2]
+        if hd == HEAD_DIM:
+            if kv_len < _SDPA256_MIN_KV_LEN:
+                return False
+        elif hd == 128:
+            if kv_len < _SDPA128_MIN_KV_LEN:
+                return False
+        else:
             return False
         if sinks is not None:
             return False
@@ -219,13 +232,25 @@ def _should_route(queries, keys, cache, mask, sinks) -> bool:
         return False
 
 
-def apply_sdpa256_attention_patch(min_kv_len: int = _SDPA256_MIN_KV_LEN) -> bool:
-    """Monkey-patch mlx-lm's scaled_dot_product_attention for head_dim=256
-    long-context prefill, and register the O(L) cost with the memory monitor."""
-    global _PATCHED, _SDPA256_MIN_KV_LEN, _FORCE_TILED
+def apply_sdpa256_attention_patch(
+    min_kv_len: int = _SDPA256_MIN_KV_LEN,
+    min_kv_len_128: int = _SDPA128_MIN_KV_LEN,
+) -> bool:
+    """Monkey-patch mlx-lm's scaled_dot_product_attention for head_dim=256 and
+    head_dim=128 long-context prefill, and register the O(L) cost with the
+    memory monitor.
+
+    head_dim=256 engages at kv_len >= min_kv_len (default 8192): MLX has no
+    fused prefill kernel for 256, so the unfused O(L^2) path is always active.
+
+    head_dim=128 engages at kv_len >= min_kv_len_128 (default 16384): MLX's
+    fused kernel handles 128 at short contexts but falls back to unfused at
+    high GQA ratios and long contexts (observed above ~24k tokens on M5 Pro)."""
+    global _PATCHED, _SDPA256_MIN_KV_LEN, _SDPA128_MIN_KV_LEN, _FORCE_TILED
     if _PATCHED:
         return False
     _SDPA256_MIN_KV_LEN = min_kv_len
+    _SDPA128_MIN_KV_LEN = min_kv_len_128
     _FORCE_TILED = _parse_force_tiled_env()
 
     try:
@@ -282,16 +307,20 @@ def apply_sdpa256_attention_patch(min_kv_len: int = _SDPA256_MIN_KV_LEN) -> bool
     except ImportError:
         pass
 
-    # Keep the prefill memory guard in lockstep: tell the monitor head_dim 256
-    # prefill is now O(L), so it stops charging the O(L^2) score matrix.
+    # Keep the prefill memory guard in lockstep: tell the monitor which head
+    # dims now use O(L) tiled prefill so it stops charging the O(L^2) score
+    # matrix for them.
     try:
         from .. import memory_monitor
 
         memory_monitor.register_tiled_prefill_head_dim(
             HEAD_DIM, min_kv_len=min_kv_len, kv_tile=_KV_TILE
         )
+        memory_monitor.register_tiled_prefill_head_dim(
+            128, min_kv_len=min_kv_len_128, kv_tile=_KV_TILE
+        )
     except Exception:
-        logger.debug("could not register sdpa256 with memory_monitor", exc_info=True)
+        logger.debug("could not register sdpa tiled patch with memory_monitor", exc_info=True)
 
     _PATCHED = True
     if _FORCE_TILED is None:
@@ -301,8 +330,10 @@ def apply_sdpa256_attention_patch(min_kv_len: int = _SDPA256_MIN_KV_LEN) -> bool
     else:
         routing = "never tiled (OMLX_SDPA256_TILED=0)"
     logger.info(
-        "sdpa256 attention patch applied (head_dim=256 prefill, kv_len>=%d, %s)",
+        "sdpa tiled attention patch applied (head_dim=256 kv_len>=%d, "
+        "head_dim=128 kv_len>=%d, %s)",
         min_kv_len,
+        min_kv_len_128,
         routing,
     )
     return True

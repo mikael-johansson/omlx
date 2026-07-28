@@ -56,8 +56,7 @@ _SDPA_FALLBACK_SCORE_DTYPE_SIZE = 2
 # omlx/patches/sdpa256_attention.py); empty otherwise, so the estimate stays
 # O(L^2) when no such kernel is active. Maps head_dim -> kv_tile (the kernel's
 # KV block width, which bounds the per-chunk score transient).
-_SDPA_TILED_PREFILL_HEAD_DIMS: dict[int, int] = {}
-_SDPA_TILED_MIN_KV_LEN = 8192
+_SDPA_TILED_PREFILL_HEAD_DIMS: dict[int, tuple[int, int]] = {}  # head_dim -> (min_kv_len, kv_tile)
 
 
 def register_tiled_prefill_head_dim(
@@ -66,10 +65,11 @@ def register_tiled_prefill_head_dim(
     """Register a head_dim whose long-context prefill now uses an O(L) tiled
     kernel, so the prefill memory estimate stops charging the O(L^2) score
     matrix for it. Must be called in lockstep with installing the kernel route,
-    or the guard keeps rejecting valid long-context requests."""
-    global _SDPA_TILED_MIN_KV_LEN
-    _SDPA_TILED_PREFILL_HEAD_DIMS[int(head_dim)] = int(kv_tile)
-    _SDPA_TILED_MIN_KV_LEN = int(min_kv_len)
+    or the guard keeps rejecting valid long-context requests.
+
+    Each head_dim stores its own (min_kv_len, kv_tile) pair so multiple head
+    dims can coexist with different thresholds (e.g. 256 at 8192, 128 at 16384)."""
+    _SDPA_TILED_PREFILL_HEAD_DIMS[int(head_dim)] = (int(min_kv_len), int(kv_tile))
 
 
 def estimate_unfused_sdpa_call_bytes(
@@ -521,7 +521,18 @@ class MemoryMonitor:
                 and query_tokens * gqa_factor <= 32
             )
 
-        return hd in _SDPA_FULL_SUPPORTED_HEAD_DIMS
+        if hd in _SDPA_FULL_SUPPORTED_HEAD_DIMS:
+            # A tiled kernel may be registered for this head_dim because the
+            # MLX fused kernel falls back to unfused above some kv_len threshold
+            # (observed for head_dim=128 at GQA-8x above ~24k tokens). Treat as
+            # unfused so the tiled-estimate branch below runs instead.
+            tiled_info = _SDPA_TILED_PREFILL_HEAD_DIMS.get(hd)
+            if tiled_info is not None:
+                min_kv, _ = tiled_info
+                if kv_len >= min_kv:
+                    return False
+            return True
+        return False
 
     def _estimate_sdpa_activation_bytes(self, query_tokens: int, kv_len: int) -> int:
         hd = self._head_dim or 0
@@ -542,14 +553,12 @@ class MemoryMonitor:
         # [n_q, query_tokens, kv_len] matrix. This matches the kernel's route
         # gate (query_len > 1, kv_len >= threshold); any query_len <= 1 already
         # returned above via the fused vector path.
-        kv_tile = _SDPA_TILED_PREFILL_HEAD_DIMS.get(hd)
-        if (
-            kv_tile is not None
-            and query_tokens > 1
-            and kv_len >= _SDPA_TILED_MIN_KV_LEN
-        ):
-            tile_scores = n_q * query_tokens * min(kv_tile, kv_len) * self._score_dtype_size
-            return output + tile_scores
+        tiled_info = _SDPA_TILED_PREFILL_HEAD_DIMS.get(hd)
+        if tiled_info is not None:
+            min_kv, kv_tile = tiled_info
+            if query_tokens > 1 and kv_len >= min_kv:
+                tile_scores = n_q * query_tokens * min(kv_tile, kv_len) * self._score_dtype_size
+                return output + tile_scores
 
         return estimate_unfused_sdpa_call_bytes(
             n_q, query_tokens, kv_len, hd, self._score_dtype_size
