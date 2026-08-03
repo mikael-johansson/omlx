@@ -66,6 +66,15 @@ _KV_TILE = 1024
 
 _NEG_INF = -1e30  # fp32 sentinel for masked logits (exp -> 0)
 
+# When _tiled_route_required estimates the unfused SDPA transient for head_dim=256,
+# it calls estimate_unfused_sdpa_call_bytes for a SINGLE layer.  In practice MLX's
+# lazy evaluation graph holds 3–6 simultaneous score matrices before flushing
+# (observed: 27B=3.25–3.73x, 35B-A3B=6.0x at kv_len 18k–26k).  Multiplying the
+# per-call estimate by this factor keeps the routing decision conservative without
+# forcing tiled at low kv_len where unfused is faster (at kv_len=8192 the 4x
+# estimate is still well under the available headroom on a freshly loaded model).
+_UNFUSED_SIMULTANEITY = 4
+
 # Live guard-headroom provider for memory-aware routing (issue #2204).
 # Registered by Scheduler.__init__ as a bound method returning the bytes left
 # under the adaptive-prefill-throttle target (hard ceiling x headroom safety,
@@ -127,7 +136,7 @@ def _tiled_route_required(queries, keys) -> bool:
             hd,
             score_dtype_size=queries.dtype.size,
         )
-        return transient > headroom
+        return transient * _UNFUSED_SIMULTANEITY > headroom
     except Exception:
         return True  # headroom info unavailable -> memory-safe default
 

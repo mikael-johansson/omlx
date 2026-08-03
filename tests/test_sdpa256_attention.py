@@ -266,12 +266,16 @@ def test_route_prefers_stock_when_unfused_fits(_sdpa256_provider_reset):
     sdpa256.set_unfused_headroom_provider(owner.headroom)
     assert sdpa256._should_route(q, k, None, "causal", None) is False
 
-    # Exactly at the estimated transient the unfused path still fits...
-    need = estimate_unfused_sdpa_call_bytes(24, 2048, 16384, 256, q.dtype.size)
-    owner.value = need
+    # The routing threshold is the single-call estimate multiplied by
+    # _UNFUSED_SIMULTANEITY (MLX holds that many score matrices live at once).
+    # At exactly that threshold the unfused path still fits...
+    per_call = estimate_unfused_sdpa_call_bytes(24, 2048, 16384, 256, q.dtype.size)
+    pipeline_depth = sdpa256._UNFUSED_SIMULTANEITY
+    threshold = per_call * pipeline_depth
+    owner.value = threshold
     assert sdpa256._should_route(q, k, None, "causal", None) is False
     # ...one byte short -> tiled.
-    owner.value = need - 1
+    owner.value = threshold - 1
     assert sdpa256._should_route(q, k, None, "causal", None) is True
 
     # Negative headroom = no active ceiling -> memory-safe default.
