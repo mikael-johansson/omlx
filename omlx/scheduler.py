@@ -3066,26 +3066,45 @@ class Scheduler:
             # so the hard cap is honored before the chunk-end check. Raises
             # RuntimeError if the min chunk would exceed the cap — the
             # #1405 cleanup path catches it and emits an error to the client.
-            n_to_process = self._adaptive_chunk_size(
-                n_to_process,
-                request_id=request.request_id,
-                loop_label="external",
-                kv_len=base_size + processed_tokens,
-            )
+            #
+            # Both _adaptive_chunk_size and _guard_prefill_chunk can raise
+            # _PrefillEvictionNeeded when memory pressure requires an idle
+            # model to be evicted.  Neither has run the model yet, so
+            # prompt_cache is in a consistent state for (base_size +
+            # processed_tokens) tokens.  Save it — plus the remaining tokens
+            # and cached_tokens count — to the request before re-raising so
+            # that _schedule_waiting can resume from this point on
+            # re-admission instead of restarting the full prefill from token 0.
+            try:
+                n_to_process = self._adaptive_chunk_size(
+                    n_to_process,
+                    request_id=request.request_id,
+                    loop_label="external",
+                    kv_len=base_size + processed_tokens,
+                )
 
-            # Pre-chunk safety guard: NEVER submit a chunk whose predicted peak
-            # would breach the prefill safety cap. The Metal command-buffer
-            # OOM is an async, uncatchable SIGABRT, so it must be prevented
-            # before submission — a post-chunk check is too late. Falls back to
-            # min_chunk after a reclaim; raises gracefully only if even the
-            # floor can't fit (caught by the #1405 path → requeue/clean error).
-            n_to_process = self._guard_prefill_chunk(
-                n_to_process,
-                kv_len=base_size + processed_tokens,
-                progress=processed_tokens,
-                loop_label="external",
-                request_id=request.request_id,
-            )
+                # Pre-chunk safety guard: NEVER submit a chunk whose predicted peak
+                # would breach the prefill safety cap. The Metal command-buffer
+                # OOM is an async, uncatchable SIGABRT, so it must be prevented
+                # before submission — a post-chunk check is too late. Falls back to
+                # min_chunk after a reclaim; raises gracefully only if even the
+                # floor can't fit (caught by the #1405 path → requeue/clean error).
+                n_to_process = self._guard_prefill_chunk(
+                    n_to_process,
+                    kv_len=base_size + processed_tokens,
+                    progress=processed_tokens,
+                    loop_label="external",
+                    request_id=request.request_id,
+                )
+            except _PrefillEvictionNeeded:
+                # input_arr holds unprocessed prefill tokens from processed_tokens
+                # onwards (last_token was split off at the top of this function).
+                request.prompt_cache = prompt_cache
+                request.remaining_tokens = (
+                    list(input_arr[0].tolist()) + list(last_token)
+                )
+                request.cached_tokens = base_size + processed_tokens
+                raise
 
             _throttle_pre = get_phys_footprint()
             # External prefill bypasses BatchGenerator, so it must establish
