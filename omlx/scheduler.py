@@ -3379,8 +3379,16 @@ class Scheduler:
         predicted_transient: int,
         requested_tokens: int,
         reason: str,
+        kv_len: int = 0,
     ) -> None:
-        """Pause a request once so EngineCore can evict idle LRU models."""
+        """Pause a request once so EngineCore can evict idle LRU models.
+
+        ``kv_len`` is the context span (cached prefix + tokens already prefilled)
+        at the moment the eviction fires.  Stored on the request so that on
+        re-admission ``_preflight_memory_check`` can treat those tokens as already
+        cached — their KV is still in current memory, so charging them again in the
+        preflight estimate would double-count and cause false rejections.
+        """
         request = self.requests.get(request_id)
         if request is None:
             return
@@ -3395,6 +3403,8 @@ class Scheduler:
             return
 
         request.prefill_eviction_retries += 1
+        if kv_len > 0:
+            request._prefill_kv_len_at_eviction = int(kv_len)
         config = getattr(self, "config", None)
         eviction_request = PrefillEvictionRequest(
             request_id=request_id,
@@ -3607,6 +3617,7 @@ class Scheduler:
                     predicted_transient=int(per_token * requested),
                     requested_tokens=requested,
                     reason="adaptive_prefill_throttle",
+                    kv_len=kv_len,
                 )
             headroom = max(target - current, 0)
             n_fit = int(headroom / per_token)
@@ -7504,6 +7515,14 @@ class Scheduler:
 
         prompt_tokens = request.num_prompt_tokens
         cached_tokens = request.cached_tokens or 0
+        # On re-admission after a mid-prefill LRU eviction, KV for the tokens
+        # already prefilled is still live in current memory.  _adaptive_chunk_size
+        # stores the context span at eviction time; use it as the effective cached
+        # count so the preflight estimate charges only the remaining delta, not the
+        # full prompt KV (which would double-count what's already in current).
+        kv_at_eviction = getattr(request, "_prefill_kv_len_at_eviction", 0)
+        if kv_at_eviction > cached_tokens:
+            cached_tokens = int(kv_at_eviction)
         new_tokens = max(prompt_tokens - cached_tokens, 0)
 
         if new_tokens == 0:
