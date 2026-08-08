@@ -67,13 +67,28 @@ _KV_TILE = 1024
 _NEG_INF = -1e30  # fp32 sentinel for masked logits (exp -> 0)
 
 # When _tiled_route_required estimates the unfused SDPA transient for head_dim=256,
-# it calls estimate_unfused_sdpa_call_bytes for a SINGLE layer.  In practice MLX's
-# lazy evaluation graph holds 3–6 simultaneous score matrices before flushing
-# (observed: 27B=3.25–3.73x, 35B-A3B=6.0x at kv_len 18k–26k).  Multiplying the
-# per-call estimate by this factor keeps the routing decision conservative without
-# forcing tiled at low kv_len where unfused is faster (at kv_len=8192 the 4x
-# estimate is still well under the available headroom on a freshly loaded model).
-_UNFUSED_SIMULTANEITY = 4
+# it calls estimate_unfused_sdpa_call_bytes for a SINGLE layer.  The actual number
+# of score matrices simultaneously alive in the lazy graph depends on kv_len:
+#
+#   Long kv_len (18k–26k): large per-layer matrices (1.7–2.5 GB) force early
+#   graph flushing → 3–6 layers simultaneous (observed 27B=3.25–3.73x,
+#   35B-A3B=6.0x).
+#
+#   Medium kv_len (8k–12k): smaller per-layer matrices (~470–940 MB) allow
+#   more layers to accumulate before the graph flushes → observed ~14x
+#   (measured from 11.3 GB transient at n=1954, kv_len≈9k for 27B).
+#
+#   Short kv_len (<4k): tiny matrices → MLX can hold ALL attention layers
+#   simultaneously → simultaneity ≈ n_attention_layers (≈28 for Qwen3.6-27B).
+#
+# The worst case is bounded by n_attention_layers.  Setting this to 32 ensures
+# that whenever unfused is chosen, the estimated transient (32 × single-call)
+# fits in headroom, and the ACTUAL transient (all-layers × single-call ≤ 32 ×
+# single-call) therefore also fits.  At low kv_len with large headroom (fresh
+# model, no concurrent requests) unfused is still chosen — the 32× estimate is
+# small and comfortably under the ceiling.  Under memory pressure (tight headroom)
+# the routing correctly falls back to tiled even at moderate kv_len.
+_UNFUSED_SIMULTANEITY = 32
 
 # Live guard-headroom provider for memory-aware routing (issue #2204).
 # Registered by Scheduler.__init__ as a bound method returning the bytes left
