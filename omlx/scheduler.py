@@ -3050,7 +3050,17 @@ class Scheduler:
             n_to_process = min(prefill_step_size, remaining)
 
             if processed_tokens == 0:
-                _sync_and_clear_cache(self._stream)
+                # Skip the pool clear when resuming from a mid-prefill LRU
+                # eviction: the Metal pool is still primed from the pre-eviction
+                # chunks, so clearing it forces a cold re-allocation on the first
+                # resumed chunk — tripling the measured delta and causing spurious
+                # OOMs that the primed-pool path never saw.  The flag is set and
+                # immediately cleared here (one-shot) so subsequent fresh-start
+                # calls (existing_cache from SSD restore) still clear the pool.
+                if getattr(request, "_skip_pool_clear_on_resume", False):
+                    request._skip_pool_clear_on_resume = False
+                else:
+                    _sync_and_clear_cache(self._stream)
 
             # Boundary-limited step size
             if boundary_enabled and block_size > 0:
@@ -3104,6 +3114,9 @@ class Scheduler:
                     list(input_arr[0].tolist()) + list(last_token)
                 )
                 request.cached_tokens = base_size + processed_tokens
+                # Signal _do_external_prefill to skip the pool clear on re-entry:
+                # the Metal pool is still primed from the pre-eviction chunks.
+                request._skip_pool_clear_on_resume = True
                 raise
 
             _throttle_pre = get_phys_footprint()
