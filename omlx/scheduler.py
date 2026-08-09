@@ -10296,6 +10296,33 @@ class Scheduler:
             def _pos_int(v: Any) -> bool:
                 return isinstance(v, int) and not isinstance(v, bool) and v > 0
 
+            # Extract intermediate_size for MLP activation estimate.
+            # Standard models expose it as a top-level int; NAS/block-per-layer
+            # models set it to null and store per-layer ffn_mult instead — in
+            # that case compute the activation-weighted average.
+            intermediate_size = _cfg_get(config, "intermediate_size")
+            if not _pos_int(intermediate_size):
+                block_cfgs = _cfg_get(config, "block_configs")
+                hs = hidden_size if _pos_int(hidden_size) else None
+                if block_cfgs and isinstance(block_cfgs, list) and hs:
+                    total_mult = 0.0
+                    count = 0
+                    for bc in block_cfgs:
+                        if isinstance(bc, dict):
+                            ffn = bc.get("ffn")
+                            no_op = ffn.get("no_op") if ffn else True
+                            mult = ffn.get("ffn_mult") if ffn else None
+                        else:
+                            ffn = getattr(bc, "ffn", None)
+                            no_op = getattr(ffn, "no_op", True) if ffn else True
+                            mult = getattr(ffn, "ffn_mult", None) if ffn else None
+                        if no_op or not mult or float(mult) <= 0:
+                            continue
+                        total_mult += float(mult)
+                        count += 1
+                    if count > 0:
+                        intermediate_size = int(hs * total_mult / count)
+
             if _pos_int(num_layers) and _pos_int(num_kv_heads) and _pos_int(head_dim):
                 self.memory_monitor.set_model_info(
                     num_layers=num_layers,
@@ -10308,12 +10335,15 @@ class Scheduler:
                     # dtype, not the (possibly fractional TurboQuant) KV width.
                     compute_dtype_size=base_dtype_size,
                     kv_bytes_per_token=kv_bytes_per_token,
+                    hidden_size=hidden_size if _pos_int(hidden_size) else None,
+                    intermediate_size=intermediate_size if _pos_int(intermediate_size) else None,
                 )
                 logger.debug(
                     f"Model info for memory estimation: "
                     f"layers={num_layers} ({num_kv_cache_layers} KVCache), "
                     f"kv_heads={num_kv_heads}, q_heads={num_attention_heads}, "
-                    f"head_dim={head_dim}, dtype_size={dtype_size}"
+                    f"head_dim={head_dim}, dtype_size={dtype_size}, "
+                    f"hidden={hidden_size}, inter={intermediate_size}"
                 )
             else:
                 logger.debug(

@@ -177,6 +177,8 @@ class MemoryMonitor:
         self._score_dtype_size: float = _SDPA_FALLBACK_SCORE_DTYPE_SIZE
         self._num_attention_heads: Optional[int] = None
         self._num_kv_cache_layers: Optional[int] = None
+        self._hidden_size: Optional[int] = None
+        self._intermediate_size: Optional[int] = None
 
         # PagedCacheManager for KV cache memory measurement
         self._paged_cache_manager: Optional["PagedCacheManager"] = None
@@ -355,6 +357,8 @@ class MemoryMonitor:
         num_kv_cache_layers: Optional[int] = None,
         compute_dtype_size: Optional[float] = None,
         kv_bytes_per_token: Optional[float] = None,
+        hidden_size: Optional[int] = None,
+        intermediate_size: Optional[int] = None,
     ) -> None:
         """
         Set model information for memory estimation.
@@ -396,6 +400,8 @@ class MemoryMonitor:
         )
         self._num_attention_heads = num_attention_heads or num_kv_heads
         self._num_kv_cache_layers = num_kv_cache_layers or num_layers
+        self._hidden_size = hidden_size if _pos_int(hidden_size) else None
+        self._intermediate_size = intermediate_size if _pos_int(intermediate_size) else None
 
         # Log estimated memory per block
         if num_layers and num_kv_heads and head_dim:
@@ -564,6 +570,30 @@ class MemoryMonitor:
             n_q, query_tokens, kv_len, hd, self._score_dtype_size
         )
 
+    def _estimate_mlp_activation_bytes(self, n_tokens: int) -> int:
+        """Estimate Metal pool growth from MLP activation tensors across all layers.
+
+        For SwiGLU MLPs, gate, up, and activated=gate*up are simultaneously alive
+        in the Metal pool during lazy eval.  Empirically a 64-layer 27B model at
+        n=2048 produces ~127 KB/layer/token peak, consistent with
+        (3*inter + hidden)*dtype.  Returns 0 when hidden_size is unknown — the
+        EWMA in the prefill throttle then calibrates on the first few chunks.
+        """
+        n_layers = self._num_layers or 0
+        hidden = self._hidden_size or 0
+        inter = self._intermediate_size
+        dtype = self._score_dtype_size
+
+        if n_layers <= 0 or n_tokens <= 0 or hidden <= 0:
+            return 0
+
+        if inter and inter > 0:
+            per_token_per_layer = (3 * inter + hidden) * dtype
+        else:
+            # SwiGLU heuristic: inter ≈ (8/3)*hidden → (3*(8/3)+1)*hidden = 9*hidden
+            per_token_per_layer = 9 * hidden * dtype
+        return int(n_layers * n_tokens * per_token_per_layer)
+
     def estimate_prefill_peak_bytes(
         self, new_tokens: int, chunk_size: int, *, cached_tokens: int = 0
     ) -> float:
@@ -644,9 +674,17 @@ class MemoryMonitor:
         query/head-dim combinations use the unfused fp32 score-matrix fallback
         and scale with total ``kv_len``.
 
+        MLP activation memory (gate, up, activated=gate*up, down projections
+        simultaneously alive across all layers in the lazy MLX graph) dominates
+        on large models: for a 64-layer 27B model at n=2048 this term is ~16 GB
+        vs ~48 MB for the tiled SDPA output.  Added here so the prefill guard
+        correctly limits chunk size before the EWMA is calibrated.
+
         Returns 0 when model info is unavailable.
         """
-        return self._estimate_sdpa_activation_bytes(n_tokens, kv_len)
+        sdpa = self._estimate_sdpa_activation_bytes(n_tokens, kv_len)
+        mlp = self._estimate_mlp_activation_bytes(n_tokens)
+        return sdpa + mlp
 
     def estimate_blocks_to_free(self, bytes_to_free: int, block_size: int) -> int:
         """
@@ -905,6 +943,34 @@ def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
             config, cache_list, dtype_size
         )
 
+        # Extract intermediate_size for MLP activation estimate.
+        # Standard models have it as a top-level int; NAS/block-per-layer
+        # models set it to null and store per-layer ffn_mult instead.
+        intermediate_size = _cfg_get(config, "intermediate_size")
+        if not _pos_int(intermediate_size):
+            block_cfgs = _cfg_get(config, "block_configs")
+            hs = hidden_size if _pos_int(hidden_size) else None
+            if block_cfgs and isinstance(block_cfgs, list) and hs:
+                total_mult = 0.0
+                count = 0
+                for bc in block_cfgs:
+                    ffn = bc.get("ffn") if isinstance(bc, dict) else getattr(bc, "ffn", None)
+                    if ffn is None:
+                        continue
+                    no_op = (
+                        ffn.get("no_op") if isinstance(ffn, dict) else getattr(ffn, "no_op", False)
+                    )
+                    if no_op:
+                        continue
+                    mult = (
+                        ffn.get("ffn_mult") if isinstance(ffn, dict) else getattr(ffn, "ffn_mult", None)
+                    )
+                    if mult and float(mult) > 0:
+                        total_mult += float(mult)
+                        count += 1
+                if count > 0:
+                    intermediate_size = int(hs * total_mult / count)
+
         # Truthiness alone isn't enough — MagicMock proxies leaking through the
         # descent (test scaffolds that don't fully spec ``model.config``) are
         # truthy but fail any later numeric comparison (``> 128`` etc.) deep
@@ -921,12 +987,15 @@ def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
                 # dtype_size already equals the compute/activation dtype.
                 compute_dtype_size=dtype_size,
                 kv_bytes_per_token=kv_bytes_per_token,
+                hidden_size=hidden_size if _pos_int(hidden_size) else None,
+                intermediate_size=intermediate_size if _pos_int(intermediate_size) else None,
             )
             logger.debug(
                 f"Model info for memory estimation: "
                 f"layers={num_layers} ({num_kv_cache_layers} KVCache), "
                 f"kv_heads={num_kv_heads}, q_heads={num_attention_heads}, "
-                f"head_dim={head_dim}, dtype_size={dtype_size}"
+                f"head_dim={head_dim}, dtype_size={dtype_size}, "
+                f"hidden={hidden_size}, inter={intermediate_size}"
             )
         else:
             logger.debug(
