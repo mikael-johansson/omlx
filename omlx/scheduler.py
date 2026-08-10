@@ -10299,7 +10299,8 @@ class Scheduler:
             # Extract intermediate_size for MLP activation estimate.
             # Standard models expose it as a top-level int; NAS/block-per-layer
             # models set it to null and store per-layer ffn_mult instead — in
-            # that case compute the activation-weighted average.
+            # that case compute the activation-weighted average using the NAS
+            # formula: intermediate_size = int(2 * ffn_mult * hidden_size / 3).
             intermediate_size = _cfg_get(config, "intermediate_size")
             if not _pos_int(intermediate_size):
                 block_cfgs = _cfg_get(config, "block_configs")
@@ -10321,7 +10322,64 @@ class Scheduler:
                         total_mult += float(mult)
                         count += 1
                     if count > 0:
-                        intermediate_size = int(hs * total_mult / count)
+                        # nemotron-nas formula: int(2/3 * ffn_mult * hidden), rounded
+                        # to nearest multiple of 256 — matches _ffn_mult_to_intermediate_size
+                        avg_mult = total_mult / count
+                        raw = int(2 * avg_mult * hs / 3)
+                        intermediate_size = raw + (256 - raw % 256) % 256
+
+            # Fallback: when config doesn't expose head_dim or hidden_size
+            # directly (e.g. nemotron-nas, where head_dim = hidden_size //
+            # num_attention_heads), read them from the first layer's attributes
+            # and MLP weight shapes.  This covers the common case where
+            # _pos_int(head_dim) blocks set_model_info from being called at all.
+            if not _pos_int(head_dim) or not _pos_int(hidden_size) or not _pos_int(intermediate_size):
+                try:
+                    _layers = (
+                        getattr(self.model, "layers", None)
+                        or getattr(getattr(self.model, "model", None), "layers", None)
+                    )
+                    for _layer in (_layers or []):
+                        if not _pos_int(hidden_size):
+                            _hs = getattr(_layer, "hidden_size", None)
+                            if _pos_int(_hs):
+                                hidden_size = _hs
+                        _attn = getattr(_layer, "self_attn", None)
+                        if _attn is not None:
+                            if not _pos_int(head_dim):
+                                _hd = getattr(_attn, "head_dim", None)
+                                if _pos_int(_hd):
+                                    head_dim = _hd
+                            if not num_kv_heads:
+                                _nkv = getattr(_attn, "n_kv_heads", None)
+                                if _pos_int(_nkv):
+                                    num_kv_heads = _nkv
+                            if not num_attention_heads:
+                                _nq = getattr(_attn, "n_heads", None)
+                                if _pos_int(_nq):
+                                    num_attention_heads = _nq
+                        if not _pos_int(intermediate_size) and _pos_int(hidden_size):
+                            _mlp = getattr(_layer, "mlp", None)
+                            if _mlp is not None:
+                                _gate = getattr(_mlp, "gate_proj", None)
+                                if _gate is not None:
+                                    _shape = getattr(
+                                        getattr(_gate, "weight", None), "shape", None
+                                    )
+                                    if (
+                                        _shape
+                                        and len(_shape) == 2
+                                        and int(_shape[1]) == hidden_size
+                                    ):
+                                        intermediate_size = int(_shape[0])
+                        if (
+                            _pos_int(head_dim)
+                            and _pos_int(hidden_size)
+                            and _pos_int(intermediate_size)
+                        ):
+                            break
+                except Exception:
+                    pass
 
             if _pos_int(num_layers) and _pos_int(num_kv_heads) and _pos_int(head_dim):
                 self.memory_monitor.set_model_info(

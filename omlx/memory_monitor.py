@@ -573,11 +573,12 @@ class MemoryMonitor:
     def _estimate_mlp_activation_bytes(self, n_tokens: int) -> int:
         """Estimate Metal pool growth from MLP activation tensors across all layers.
 
-        For SwiGLU MLPs, gate, up, and activated=gate*up are simultaneously alive
-        in the Metal pool during lazy eval.  Empirically a 64-layer 27B model at
-        n=2048 produces ~127 KB/layer/token peak, consistent with
-        (3*inter + hidden)*dtype.  Returns 0 when hidden_size is unknown — the
-        EWMA in the prefill throttle then calibrates on the first few chunks.
+        For SwiGLU MLPs, gate, up, activated=gate*up, and the output projection
+        residual are simultaneously alive in the Metal pool during lazy eval.
+        The formula (3*inter + 2*hidden)*dtype captures gate+up+activated+down+residual;
+        empirically this is ~11% above measured peak for a 64-layer 27B model, giving
+        real headroom once the 1.3x safety factor is applied.  Returns 0 when
+        hidden_size is unknown — the EWMA in the prefill throttle then calibrates.
         """
         n_layers = self._num_layers or 0
         hidden = self._hidden_size or 0
@@ -588,10 +589,11 @@ class MemoryMonitor:
             return 0
 
         if inter and inter > 0:
-            per_token_per_layer = (3 * inter + hidden) * dtype
+            # gate + up + activated(=gate*up) + down + output-residual
+            per_token_per_layer = (3 * inter + 2 * hidden) * dtype
         else:
-            # SwiGLU heuristic: inter ≈ (8/3)*hidden → (3*(8/3)+1)*hidden = 9*hidden
-            per_token_per_layer = 9 * hidden * dtype
+            # SwiGLU heuristic: inter ≈ (8/3)*hidden → (3*(8/3)+2)*hidden = 10*hidden
+            per_token_per_layer = 10 * hidden * dtype
         return int(n_layers * n_tokens * per_token_per_layer)
 
     def estimate_prefill_peak_bytes(
@@ -969,7 +971,11 @@ def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
                         total_mult += float(mult)
                         count += 1
                 if count > 0:
-                    intermediate_size = int(hs * total_mult / count)
+                    # nemotron-nas formula: int(2/3 * ffn_mult * hidden), rounded
+                    # to nearest multiple of 256 — matches _ffn_mult_to_intermediate_size
+                    avg_mult = total_mult / count
+                    raw = int(2 * avg_mult * hs / 3)
+                    intermediate_size = raw + (256 - raw % 256) % 256
 
         # Truthiness alone isn't enough — MagicMock proxies leaking through the
         # descent (test scaffolds that don't fully spec ``model.config``) are
