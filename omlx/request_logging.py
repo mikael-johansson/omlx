@@ -88,14 +88,91 @@ def _extract_chat_slug_source(messages: Iterable[Any]) -> tuple[str, Optional[st
     return " ".join(text_parts), filename
 
 
+def _content_part_display(part: Any) -> str:
+    """Full-text (not truncated) rendering of one content part, for the
+    readable prompt transcript — as opposed to ``_extract_chat_slug_source``,
+    which only needs a short slug."""
+    ptype = _get(part, "type")
+    if ptype == "text":
+        return _get(part, "text") or ""
+    if ptype == "image_url":
+        return "[image attached]"
+    if ptype == "input_audio":
+        return "[audio attached]"
+    if ptype == "file":
+        file_obj = _get(part, "file")
+        fname = _get(file_obj, "filename")
+        return f"[file attached: {fname}]" if fname else "[file attached]"
+    return ""
+
+
+def _message_display_text(message: Any) -> str:
+    """Full readable text for one chat message: content, thinking, tool calls."""
+    content = _get(message, "content")
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        text = "\n".join(
+            part_text
+            for part_text in (_content_part_display(p) for p in content)
+            if part_text
+        )
+    else:
+        text = ""
+
+    reasoning = _get(message, "reasoning_content")
+    if reasoning:
+        thinking_block = f"[thinking]\n{reasoning}\n[/thinking]"
+        text = f"{thinking_block}\n{text}" if text else thinking_block
+
+    tool_calls = _get(message, "tool_calls")
+    if tool_calls:
+        call_lines = []
+        for tc in tool_calls:
+            fn = _get(tc, "function") or {}
+            name = _get(fn, "name", "")
+            args = _get(fn, "arguments", "")
+            call_lines.append(f"[tool_call: {name}({args})]")
+        tool_text = "\n".join(call_lines)
+        text = f"{text}\n{tool_text}" if text else tool_text
+
+    return text
+
+
+def format_chat_transcript(messages: Iterable[Any]) -> str:
+    """Render chat messages as a readable, un-escaped transcript:
+
+        SYSTEM:
+        <system prompt text>
+
+        USER:
+        <user message text>
+
+        ASSISTANT:
+        <assistant reply text>
+
+    Used for the request log's ``=== PROMPT ===`` section so long system
+    prompts and multi-turn chats stay readable instead of JSON-escaped.
+    """
+    blocks = []
+    for message in messages or []:
+        role = (_get(message, "role") or "unknown").upper()
+        name = _get(message, "name")
+        header = f"{role} ({name})" if name else role
+        text = _message_display_text(message)
+        blocks.append(f"{header}:\n{text}".rstrip())
+    return "\n\n".join(blocks)
+
+
 def build_request_log_path(
     requests_dir: Path,
     *,
     prompt: str | list[str] | None = None,
     messages: Iterable[Any] | None = None,
     model: str = "",
+    request_id: str = "",
 ) -> Path:
-    """Build the `<ISO8601>_<first 10 words of prompt>.log` path.
+    """Build the `<ISO8601>_<request_id>_<first 10 words of prompt>.log` path.
 
     Exactly one of ``prompt`` (completions) or ``messages`` (chat) should be
     given. For chat requests with no usable text (image-only VLM/OCR input),
@@ -120,7 +197,13 @@ def build_request_log_path(
         slug = "request"
 
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
-    base_name = f"{timestamp}_{slug}"
+    name_parts = [timestamp]
+    if request_id:
+        # Max 40 chars: client-supplied X-Request-Id headers are arbitrary
+        # length/content, and this only needs to be enough to grep by.
+        name_parts.append(_sanitize_slug_component(request_id, max_len=40))
+    name_parts.append(slug)
+    base_name = "_".join(name_parts)
 
     path = requests_dir / f"{base_name}.log"
     suffix = 2
@@ -173,6 +256,8 @@ class RequestLogWriter:
         sampling_params: dict,
         model_settings: Optional[dict],
         request_body: dict,
+        prompt: str | list[str] | None = None,
+        messages: Iterable[Any] | None = None,
     ) -> None:
         lines = [
             "=== oMLX REQUEST LOG ===",
@@ -204,6 +289,20 @@ class RequestLogWriter:
             json.dumps(request_body, indent=2, default=str),
         ]
         self._write(_format_block(lines))
+
+        # Readable, un-escaped rendering of the prompt/chat — JSON-escaped
+        # newlines in the block above make long system prompts and
+        # multi-turn chats hard to read; this repeats the same content in
+        # plain text.
+        prompt_text: Optional[str] = None
+        if prompt is not None:
+            prompt_text = (
+                prompt if isinstance(prompt, str) else "\n\n---\n\n".join(prompt)
+            )
+        elif messages is not None:
+            prompt_text = format_chat_transcript(messages)
+        if prompt_text is not None:
+            self._write(_format_block(["", "=== PROMPT ===", prompt_text]))
 
     def write_chunk(self, text: str) -> None:
         """Append a decoded response-text delta (streaming path)."""
@@ -349,6 +448,7 @@ def get_request_log_writer(
     prompt: str | list[str] | None = None,
     messages: Iterable[Any] | None = None,
     model: str = "",
+    request_id: str = "",
 ) -> "RequestLogWriter | NullRequestLogWriter":
     """Factory: returns a real writer when enabled, a no-op writer otherwise.
 
@@ -361,5 +461,11 @@ def get_request_log_writer(
 
     base_path = getattr(global_settings, "base_path", None)
     requests_dir = logging_settings.get_requests_dir(base_path)
-    path = build_request_log_path(requests_dir, prompt=prompt, messages=messages, model=model)
+    path = build_request_log_path(
+        requests_dir,
+        prompt=prompt,
+        messages=messages,
+        model=model,
+        request_id=request_id,
+    )
     return RequestLogWriter(path)

@@ -8,6 +8,7 @@ from omlx.request_logging import (
     NullRequestLogWriter,
     RequestLogWriter,
     build_request_log_path,
+    format_chat_transcript,
     get_request_log_writer,
 )
 
@@ -117,6 +118,202 @@ class TestBuildRequestLogPathChat:
         ]
         path = build_request_log_path(tmp_path, messages=messages, model="vlm")
         assert "Describe_this_image_in_detail" in path.name
+
+
+class TestBuildRequestLogPathRequestId:
+    """request_id, when given, sits right after the timestamp and before the slug."""
+
+    def test_request_id_inserted_after_timestamp(self, tmp_path):
+        path = build_request_log_path(
+            tmp_path, prompt="hello world", request_id="req-abc123"
+        )
+        # Format: <timestamp>_<request_id>_<slug>.log
+        stem = path.name[: -len(".log")]
+        parts = stem.split("_")
+        assert parts[1] == "req-abc123"
+        assert path.name.endswith("_req-abc123_hello_world.log")
+
+    def test_request_id_omitted_when_not_given(self, tmp_path):
+        path = build_request_log_path(tmp_path, prompt="hello world")
+        assert path.name.endswith("_hello_world.log")
+        assert "req-" not in path.name
+
+    def test_request_id_sanitized_and_length_capped(self, tmp_path):
+        path = build_request_log_path(
+            tmp_path,
+            prompt="hi",
+            request_id="weird/id:with*bad?chars" + "x" * 100,
+        )
+        for ch in '/:*?<>|"':
+            assert ch not in path.name
+        # request_id component itself must be capped at 40 chars.
+        stem = path.name[: -len(".log")]
+        request_id_component = stem.split("_")[1]
+        assert len(request_id_component) <= 40
+
+    def test_request_id_works_for_chat_requests_too(self, tmp_path):
+        messages = [{"role": "user", "content": "hi there"}]
+        path = build_request_log_path(
+            tmp_path, messages=messages, model="m", request_id="chatcmpl-xyz"
+        )
+        assert "chatcmpl-xyz" in path.name
+
+
+class TestFormatChatTranscript:
+    """Readable, un-escaped chat transcript for the request log's PROMPT section."""
+
+    def test_basic_roles_rendered_uppercase_with_text(self):
+        messages = [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "Hello!"},
+            {"role": "assistant", "content": "Hi there."},
+        ]
+        transcript = format_chat_transcript(messages)
+        assert "SYSTEM:\nBe concise." in transcript
+        assert "USER:\nHello!" in transcript
+        assert "ASSISTANT:\nHi there." in transcript
+        # Order preserved, blocks separated by a blank line.
+        assert transcript.index("SYSTEM:") < transcript.index("USER:") < transcript.index(
+            "ASSISTANT:"
+        )
+
+    def test_multiline_content_not_escaped(self):
+        messages = [{"role": "system", "content": "Line one.\nLine two.\nLine three."}]
+        transcript = format_chat_transcript(messages)
+        assert "\\n" not in transcript
+        assert "Line one.\nLine two.\nLine three." in transcript
+
+    def test_content_parts_joined_with_attachment_placeholders(self):
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Check this out"},
+                    {"type": "image_url", "image_url": {"url": "data:..."}},
+                ],
+            }
+        ]
+        transcript = format_chat_transcript(messages)
+        assert "Check this out" in transcript
+        assert "[image attached]" in transcript
+
+    def test_file_attachment_shows_filename(self):
+        messages = [
+            {
+                "role": "user",
+                "content": [{"type": "file", "file": {"filename": "report.pdf"}}],
+            }
+        ]
+        transcript = format_chat_transcript(messages)
+        assert "[file attached: report.pdf]" in transcript
+
+    def test_tool_calls_rendered(self):
+        messages = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "function": {"name": "get_weather", "arguments": '{"city": "SF"}'},
+                    }
+                ],
+            }
+        ]
+        transcript = format_chat_transcript(messages)
+        assert '[tool_call: get_weather({"city": "SF"})]' in transcript
+
+    def test_reasoning_content_shown_as_thinking_block(self):
+        messages = [
+            {
+                "role": "assistant",
+                "content": "The answer is 4.",
+                "reasoning_content": "2 + 2 = 4",
+            }
+        ]
+        transcript = format_chat_transcript(messages)
+        assert "[thinking]\n2 + 2 = 4\n[/thinking]" in transcript
+        assert "The answer is 4." in transcript
+
+    def test_named_participant_shown_in_header(self):
+        messages = [{"role": "user", "content": "hi", "name": "alice"}]
+        transcript = format_chat_transcript(messages)
+        assert "USER (alice):\nhi" in transcript
+
+    def test_pydantic_messages_supported(self):
+        from omlx.api.openai_models import Message
+
+        messages = [
+            Message(role="system", content="System text."),
+            Message(role="user", content="User text."),
+        ]
+        transcript = format_chat_transcript(messages)
+        assert "SYSTEM:\nSystem text." in transcript
+        assert "USER:\nUser text." in transcript
+
+
+class TestWriteHeaderPromptTranscript:
+    """RequestLogWriter.write_header appends a readable === PROMPT === section."""
+
+    def _base_header_kwargs(self):
+        return dict(
+            request_id="r1",
+            client_host="127.0.0.1",
+            method="POST",
+            path="/v1/completions",
+            headers={},
+            model="m",
+            resolved_model="m",
+            sampling_params={},
+            model_settings=None,
+        )
+
+    def test_completions_prompt_written_unescaped(self, tmp_path):
+        path = tmp_path / "h.log"
+        writer = RequestLogWriter(path)
+        prompt_text = "Line one.\nLine two with \"quotes\"."
+        writer.write_header(
+            **self._base_header_kwargs(),
+            request_body={"prompt": prompt_text},
+            prompt=prompt_text,
+        )
+        writer.close()
+        content = path.read_text()
+        assert "=== PROMPT ===" in content
+        # Un-escaped: real newline present, not a literal backslash-n.
+        assert "Line one.\nLine two" in content
+        # The JSON REQUEST block still has it escaped; PROMPT block must not.
+        prompt_section = content.split("=== PROMPT ===")[1]
+        assert "\\n" not in prompt_section
+
+    def test_chat_prompt_written_as_transcript(self, tmp_path):
+        path = tmp_path / "h2.log"
+        writer = RequestLogWriter(path)
+        messages = [
+            {"role": "system", "content": "You are terse."},
+            {"role": "user", "content": "Ping"},
+        ]
+        writer.write_header(
+            **self._base_header_kwargs(),
+            request_body={"messages": messages},
+            messages=messages,
+        )
+        writer.close()
+        content = path.read_text()
+        prompt_section = content.split("=== PROMPT ===")[1]
+        assert "SYSTEM:\nYou are terse." in prompt_section
+        assert "USER:\nPing" in prompt_section
+
+    def test_no_prompt_section_when_neither_given(self, tmp_path):
+        path = tmp_path / "h3.log"
+        writer = RequestLogWriter(path)
+        writer.write_header(
+            **self._base_header_kwargs(),
+            request_body={},
+        )
+        writer.close()
+        content = path.read_text()
+        assert "=== PROMPT ===" not in content
 
 
 class TestBuildRequestLogPathCollisions:

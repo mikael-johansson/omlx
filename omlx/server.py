@@ -2482,14 +2482,18 @@ async def _create_markitdown_chat_completion(
             detail=f"Model not found: {MARKITDOWN_MODEL_ID}",
         )
 
+    log_request_id = (
+        (http_request.headers.get("x-request-id") if http_request else None)
+        or str(uuid.uuid4())
+    )
     log_writer = get_request_log_writer(
-        _server_state.global_settings, messages=request.messages, model=request.model
+        _server_state.global_settings,
+        messages=request.messages,
+        model=request.model,
+        request_id=log_request_id,
     )
     log_writer.write_header(
-        request_id=(
-            (http_request.headers.get("x-request-id") if http_request else None)
-            or str(uuid.uuid4())
-        ),
+        request_id=log_request_id,
         client_host=(
             http_request.client.host
             if http_request is not None and http_request.client
@@ -2503,6 +2507,7 @@ async def _create_markitdown_chat_completion(
         sampling_params={},
         model_settings=None,
         request_body=request.model_dump(exclude_none=True),
+        messages=request.messages,
     )
 
     if request.stream:
@@ -3077,8 +3082,16 @@ async def create_completion(
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
     lease = _LLMEngineLease()
+    # Thread the client-provided X-Request-ID when present so the 400 log
+    # line, the request-log filename, and the FastAPI handler trace all
+    # correlate with whatever the client is using on its side.
+    upstream_request_id = http_request.headers.get("x-request-id")
+    log_request_id = upstream_request_id or str(uuid.uuid4())
     log_writer = get_request_log_writer(
-        _server_state.global_settings, prompt=request.prompt, model=request.model
+        _server_state.global_settings,
+        prompt=request.prompt,
+        model=request.model,
+        request_id=log_request_id,
     )
     try:
         load_start = time.perf_counter()
@@ -3099,10 +3112,6 @@ async def create_completion(
 
         # Pre-flight prefill memory guard — see create_chat_completion for
         # the reason this must precede any StreamingResponse return.
-        # Thread the client-provided X-Request-ID when present so the 400
-        # log line and the FastAPI handler trace correlate with whatever
-        # the client is using on its side.
-        upstream_request_id = http_request.headers.get("x-request-id")
         await _raise_if_llm_lease_abort_requested(lease)
         for prompt in prompts:
             await engine.preflight_completion(prompt, request_id=upstream_request_id)
@@ -3111,7 +3120,7 @@ async def create_completion(
         resolved_model = resolve_model_id(request.model) or request.model
         model_settings = get_model_settings_for_request(request.model)
         log_writer.write_header(
-            request_id=upstream_request_id or str(uuid.uuid4()),
+            request_id=log_request_id,
             client_host=http_request.client.host if http_request.client else None,
             method=http_request.method,
             path=http_request.url.path,
@@ -3133,6 +3142,7 @@ async def create_completion(
             ),
             model_settings=model_settings.to_dict() if model_settings else None,
             request_body=request.model_dump(exclude_none=True),
+            prompt=request.prompt,
         )
 
         if request.stream:
@@ -3399,8 +3409,12 @@ async def create_chat_completion(
         )
 
     lease = _LLMEngineLease()
+    log_request_id = http_request.headers.get("x-request-id") or str(uuid.uuid4())
     log_writer = get_request_log_writer(
-        _server_state.global_settings, messages=request.messages, model=request.model
+        _server_state.global_settings,
+        messages=request.messages,
+        model=request.model,
+        request_id=log_request_id,
     )
     try:
         load_start = time.perf_counter()
@@ -3424,7 +3438,7 @@ async def create_chat_completion(
             request.chat_template_kwargs,
         )
         log_writer.write_header(
-            request_id=http_request.headers.get("x-request-id") or str(uuid.uuid4()),
+            request_id=log_request_id,
             client_host=http_request.client.host if http_request.client else None,
             method=http_request.method,
             path=http_request.url.path,
@@ -3446,6 +3460,7 @@ async def create_chat_completion(
             ),
             model_settings=ms.to_dict() if ms else None,
             request_body=request.model_dump(exclude_none=True),
+            messages=request.messages,
         )
 
         # Extract messages - different engines need different content handling.
