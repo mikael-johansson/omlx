@@ -2419,21 +2419,30 @@ async def _stream_markitdown_chat_response(
     yield f"data: {role_chunk.model_dump_json(exclude_none=True)}\n\n"
 
     emitted = False
-    async for markdown in markdown_chunks:
-        if not markdown:
-            continue
-        emitted = True
-        log_writer.write_chunk(markdown)
-        content_chunk = ChatCompletionChunk(
-            id=response_id,
-            model=request.model,
-            choices=[
-                ChatCompletionChunkChoice(
-                    delta=ChatCompletionChunkDelta(content=markdown),
-                )
-            ],
+    try:
+        async for markdown in markdown_chunks:
+            if not markdown:
+                continue
+            emitted = True
+            log_writer.write_chunk(markdown)
+            content_chunk = ChatCompletionChunk(
+                id=response_id,
+                model=request.model,
+                choices=[
+                    ChatCompletionChunkChoice(
+                        delta=ChatCompletionChunkDelta(content=markdown),
+                    )
+                ],
+            )
+            yield f"data: {content_chunk.model_dump_json(exclude_none=True)}\n\n"
+    except asyncio.CancelledError as exc:
+        # Client disconnected (see stream_completion for the general
+        # explanation of why CancelledError needs its own branch).
+        log_writer.write_error(
+            exc, partial={"total_duration": time.perf_counter() - start_time}
         )
-        yield f"data: {content_chunk.model_dump_json(exclude_none=True)}\n\n"
+        log_writer.close()
+        raise
 
     if not emitted:
         exc = MarkItDownRequestError(
@@ -2549,6 +2558,14 @@ async def _create_markitdown_chat_completion(
                 get_sampling_params=get_sampling_params,
                 latest_user_only=True,
             )
+        except asyncio.CancelledError as exc:
+            # Client disconnected (see stream_completion for the general
+            # explanation of why CancelledError needs its own branch).
+            log_writer.write_error(
+                exc, partial={"total_duration": time.perf_counter() - start_time}
+            )
+            log_writer.close()
+            raise
         except MarkItDownRequestError as exc:
             http_exc = HTTPException(status_code=exc.status_code, detail=exc.detail)
             log_writer.write_error(
@@ -3241,7 +3258,12 @@ async def create_completion(
                     total_completion_tokens += output.completion_tokens
                     total_prompt_tokens += output.prompt_tokens
                     total_cached_tokens += output.cached_tokens
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
+                # CancelledError (client disconnected, request cancelled by
+                # _with_json_keepalive's disconnect poll) is a BaseException
+                # in Python 3.8+, not an Exception — it must be caught
+                # explicitly or a mid-generation disconnect silently skips
+                # both the response and the error/partial-footer log entry.
                 elapsed = time.perf_counter() - start_time
                 log_writer.write_error(
                     exc,
@@ -3792,7 +3814,10 @@ async def create_chat_completion(
 
             try:
                 output = await engine.chat(messages=messages, **chat_kwargs)
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
+                # See create_completion._build_completion for why
+                # CancelledError must be caught explicitly (client
+                # disconnect during _with_json_keepalive's disconnect poll).
                 elapsed = time.perf_counter() - start_time
                 log_writer.write_error(
                     exc,
@@ -4393,6 +4418,27 @@ async def stream_completion(
     start_time = time.perf_counter()
     first_token_time = None
     last_output = None
+
+    def _partial_metrics(elapsed: float) -> dict:
+        return {
+            "prompt_tokens": getattr(last_output, "prompt_tokens", 0) or 0,
+            "completion_tokens": getattr(last_output, "completion_tokens", 0) or 0,
+            "cached_tokens": getattr(last_output, "cached_tokens", 0) or 0,
+            "total_duration": elapsed,
+            "ttft": (first_token_time - start_time) if first_token_time else None,
+            "arrival_time": getattr(last_output, "arrival_time", None),
+            "prefill_started_at": getattr(last_output, "prefill_started_at", None),
+            "generation_started_at": getattr(
+                last_output, "generation_started_at", None
+            ),
+            "concurrent_at_prefill_start": getattr(
+                last_output, "concurrent_at_prefill_start", 0
+            ),
+            "concurrent_at_decode_start": getattr(
+                last_output, "concurrent_at_decode_start", 0
+            ),
+        }
+
     # Parity with the non-streaming path: when the prompt opens a thinking
     # block, the first chunk carries the scheduler's synthetic think opener;
     # strip it once so the stream is a pure continuation of the prompt.
@@ -4471,32 +4517,22 @@ async def stream_completion(
                 ],
             }
             yield f"data: {json.dumps(data)}\n\n"
+    except asyncio.CancelledError as e:
+        # Client disconnected (caught by _with_sse_keepalive's disconnect
+        # poll, which cancels the task driving this generator) or the
+        # server is shutting down. CancelledError is a BaseException in
+        # Python 3.8+, so it needs its own branch — an `except Exception`
+        # alone silently skips both the response and this log entry,
+        # leaving a request-log file with a header but no response,
+        # footer, or error section and no clue what happened.
+        elapsed = time.perf_counter() - start_time
+        log_writer.write_error(e, partial=_partial_metrics(elapsed))
+        log_writer.close()
+        raise
     except Exception as e:
         logger.error(f"Error during completion streaming: {e}")
         elapsed = time.perf_counter() - start_time
-        log_writer.write_error(
-            e,
-            partial={
-                "prompt_tokens": getattr(last_output, "prompt_tokens", 0) or 0,
-                "completion_tokens": getattr(last_output, "completion_tokens", 0) or 0,
-                "cached_tokens": getattr(last_output, "cached_tokens", 0) or 0,
-                "total_duration": elapsed,
-                "ttft": (
-                    (first_token_time - start_time) if first_token_time else None
-                ),
-                "arrival_time": getattr(last_output, "arrival_time", None),
-                "prefill_started_at": getattr(last_output, "prefill_started_at", None),
-                "generation_started_at": getattr(
-                    last_output, "generation_started_at", None
-                ),
-                "concurrent_at_prefill_start": getattr(
-                    last_output, "concurrent_at_prefill_start", 0
-                ),
-                "concurrent_at_decode_start": getattr(
-                    last_output, "concurrent_at_decode_start", 0
-                ),
-            },
-        )
+        log_writer.write_error(e, partial=_partial_metrics(elapsed))
         log_writer.close()
         error_data = {"error": {"message": str(e), "type": "server_error"}}
         yield f"data: {json.dumps(error_data)}\n\n"
@@ -4695,6 +4731,27 @@ async def stream_chat_completion(
     accumulated_text = ""
     has_tools = bool(kwargs.get("tools"))
     start_in_thinking = False
+
+    def _partial_metrics(elapsed: float) -> dict:
+        return {
+            "prompt_tokens": getattr(last_output, "prompt_tokens", 0) or 0,
+            "completion_tokens": getattr(last_output, "completion_tokens", 0) or 0,
+            "cached_tokens": getattr(last_output, "cached_tokens", 0) or 0,
+            "total_duration": elapsed,
+            "ttft": (first_token_time - start_time) if first_token_time else None,
+            "arrival_time": getattr(last_output, "arrival_time", None),
+            "prefill_started_at": getattr(last_output, "prefill_started_at", None),
+            "generation_started_at": getattr(
+                last_output, "generation_started_at", None
+            ),
+            "concurrent_at_prefill_start": getattr(
+                last_output, "concurrent_at_prefill_start", 0
+            ),
+            "concurrent_at_decode_start": getattr(
+                last_output, "concurrent_at_decode_start", 0
+            ),
+        }
+
     try:
         tokenizer = getattr(engine, "tokenizer", None)
         if tokenizer is not None:
@@ -4788,32 +4845,20 @@ async def stream_chat_completion(
                             ],
                         )
                         yield f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+    except asyncio.CancelledError as e:
+        # See stream_completion for why this needs its own branch: it's a
+        # BaseException in Python 3.8+, thrown here when
+        # _with_sse_keepalive cancels the task after detecting a client
+        # disconnect, and `except Exception` alone would silently skip
+        # both the response and this log entry.
+        elapsed = time.perf_counter() - start_time
+        log_writer.write_error(e, partial=_partial_metrics(elapsed))
+        log_writer.close()
+        raise
     except Exception as e:
         logger.error(f"Error during chat streaming: {e}")
         elapsed = time.perf_counter() - start_time
-        log_writer.write_error(
-            e,
-            partial={
-                "prompt_tokens": getattr(last_output, "prompt_tokens", 0) or 0,
-                "completion_tokens": getattr(last_output, "completion_tokens", 0) or 0,
-                "cached_tokens": getattr(last_output, "cached_tokens", 0) or 0,
-                "total_duration": elapsed,
-                "ttft": (
-                    (first_token_time - start_time) if first_token_time else None
-                ),
-                "arrival_time": getattr(last_output, "arrival_time", None),
-                "prefill_started_at": getattr(last_output, "prefill_started_at", None),
-                "generation_started_at": getattr(
-                    last_output, "generation_started_at", None
-                ),
-                "concurrent_at_prefill_start": getattr(
-                    last_output, "concurrent_at_prefill_start", 0
-                ),
-                "concurrent_at_decode_start": getattr(
-                    last_output, "concurrent_at_decode_start", 0
-                ),
-            },
-        )
+        log_writer.write_error(e, partial=_partial_metrics(elapsed))
         log_writer.close()
         error_data = {"error": {"message": str(e), "type": "server_error"}}
         yield f"data: {json.dumps(error_data)}\n\n"
