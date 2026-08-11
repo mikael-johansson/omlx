@@ -125,6 +125,17 @@ class Request:
     generation_started_at: Optional[float] = None
     last_activity_at: Optional[float] = None
 
+    # Queue-wait / concurrency instrumentation (REQUEST_LOGGING.md).
+    # ``prefill_started_at`` is set once, when the request leaves
+    # ``Scheduler.waiting`` and begins active processing — so
+    # ``prefill_started_at - arrival_time`` is pure queue-wait time, and
+    # ``generation_started_at - prefill_started_at`` is prefill duration.
+    # The ``concurrent_at_*`` counters record how many *other* requests
+    # were already admitted (running or prefilling) at each transition.
+    prefill_started_at: Optional[float] = None
+    concurrent_at_prefill_start: int = 0
+    concurrent_at_decode_start: int = 0
+
     # For BatchGenerator integration
     batch_uid: Optional[int] = None  # UID assigned by BatchGenerator
 
@@ -297,6 +308,15 @@ class RequestOutput:
     # Structured internal error classification for API-layer mapping.
     error_code: Optional[str] = None
     error_metadata: Optional[Dict[str, Any]] = None
+
+    # Queue-wait / concurrency instrumentation, copied from the scheduler's
+    # internal Request at output-build time (REQUEST_LOGGING.md). See
+    # Request.prefill_started_at for the exact semantics.
+    arrival_time: Optional[float] = None
+    prefill_started_at: Optional[float] = None
+    generation_started_at: Optional[float] = None
+    concurrent_at_prefill_start: int = 0
+    concurrent_at_decode_start: int = 0
 
     @property
     def usage(self) -> Dict[str, int]:

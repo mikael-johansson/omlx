@@ -634,6 +634,11 @@ class LoggingSettings:
 
     log_dir: str | None = None  # None means {base_path}/logs
     retention_days: int = 7  # Number of days to keep rotated log files
+    # Full request/response disk logging (REQUEST_LOGGING.md). Off by
+    # default: writes complete prompts/responses/headers to
+    # {log_dir}/requests/ with no redaction and no auto-pruning, so it
+    # must be an explicit operator opt-in.
+    request_logging_enabled: bool = False
 
     def get_log_dir(self, base_path: Path) -> Path:
         """
@@ -649,11 +654,24 @@ class LoggingSettings:
             return Path(self.log_dir).expanduser().resolve()
         return base_path / "logs"
 
+    def get_requests_dir(self, base_path: Path) -> Path:
+        """
+        Get the resolved directory for per-request request/response logs.
+
+        Args:
+            base_path: Base oMLX directory.
+
+        Returns:
+            Resolved requests log directory path ({log_dir}/requests).
+        """
+        return self.get_log_dir(base_path) / "requests"
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
         return {
             "log_dir": self.log_dir,
             "retention_days": self.retention_days,
+            "request_logging_enabled": self.request_logging_enabled,
         }
 
     @classmethod
@@ -662,6 +680,7 @@ class LoggingSettings:
         return cls(
             log_dir=data.get("log_dir"),
             retention_days=data.get("retention_days", 7),
+            request_logging_enabled=data.get("request_logging_enabled", False),
         )
 
 

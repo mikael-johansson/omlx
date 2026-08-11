@@ -643,6 +643,7 @@ class TestLoggingSettings:
         settings = LoggingSettings()
         assert settings.log_dir is None
         assert settings.retention_days == 7
+        assert settings.request_logging_enabled is False
 
     def test_custom_values(self):
         """Test custom values."""
@@ -673,7 +674,11 @@ class TestLoggingSettings:
         """Test conversion to dictionary."""
         settings = LoggingSettings(log_dir="/logs", retention_days=30)
         result = settings.to_dict()
-        assert result == {"log_dir": "/logs", "retention_days": 30}
+        assert result == {
+            "log_dir": "/logs",
+            "retention_days": 30,
+            "request_logging_enabled": False,
+        }
 
     def test_from_dict(self):
         """Test creation from dictionary."""
@@ -688,6 +693,25 @@ class TestLoggingSettings:
         settings = LoggingSettings.from_dict(data)
         assert settings.log_dir == "/custom"
         assert settings.retention_days == 7  # default
+        assert settings.request_logging_enabled is False  # default
+
+    def test_request_logging_enabled_round_trip(self):
+        """request_logging_enabled survives to_dict/from_dict round-trip."""
+        settings = LoggingSettings(request_logging_enabled=True)
+        assert settings.to_dict()["request_logging_enabled"] is True
+        restored = LoggingSettings.from_dict(settings.to_dict())
+        assert restored.request_logging_enabled is True
+
+    def test_get_requests_dir(self):
+        """get_requests_dir composes get_log_dir() with a 'requests' subdir."""
+        settings = LoggingSettings(log_dir=None)
+        base_path = Path("/tmp/omlx")
+        assert settings.get_requests_dir(base_path) == Path("/tmp/omlx/logs/requests")
+
+    def test_get_requests_dir_custom_log_dir(self):
+        settings = LoggingSettings(log_dir="/custom/logs")
+        base_path = Path("/tmp/omlx")
+        assert settings.get_requests_dir(base_path) == Path("/custom/logs/requests")
 
 
 class TestMemorySettings:

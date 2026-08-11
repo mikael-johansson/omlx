@@ -755,6 +755,15 @@ class BatchedEngine(BaseEngine):
             tool_calls=output.tool_calls,
             cached_tokens=output.cached_tokens,
             first_token_at=output.first_token_at,
+            arrival_time=getattr(output, "arrival_time", None),
+            prefill_started_at=getattr(output, "prefill_started_at", None),
+            generation_started_at=getattr(output, "generation_started_at", None),
+            concurrent_at_prefill_start=getattr(
+                output, "concurrent_at_prefill_start", 0
+            ),
+            concurrent_at_decode_start=getattr(
+                output, "concurrent_at_decode_start", 0
+            ),
         )
 
     async def stream_generate(
@@ -843,6 +852,17 @@ class BatchedEngine(BaseEngine):
                     cached_tokens=output.cached_tokens,
                     generated_at=getattr(output, "generated_at", None),
                     generated_until=getattr(output, "generated_until", None),
+                    arrival_time=getattr(output, "arrival_time", None),
+                    prefill_started_at=getattr(output, "prefill_started_at", None),
+                    generation_started_at=getattr(
+                        output, "generation_started_at", None
+                    ),
+                    concurrent_at_prefill_start=getattr(
+                        output, "concurrent_at_prefill_start", 0
+                    ),
+                    concurrent_at_decode_start=getattr(
+                        output, "concurrent_at_decode_start", 0
+                    ),
                 )
         except GeneratorExit:
             # Client disconnected

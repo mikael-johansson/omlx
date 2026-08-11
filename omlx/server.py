@@ -51,7 +51,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi import Request as FastAPIRequest
@@ -191,6 +191,7 @@ from .exceptions import (
     SchedulerQueueFullError,
 )
 from .model_settings import forced_ct_keys, merge_chat_template_request_kwargs
+from .request_logging import NullRequestLogWriter, get_request_log_writer
 from .server_metrics import get_server_metrics, reset_server_metrics
 
 logging.basicConfig(level=logging.INFO)
@@ -2400,7 +2401,11 @@ async def _stream_markitdown_chat_response(
     request: ChatCompletionRequest,
     markdown_chunks: AsyncIterator[str],
     response_id: str | None = None,
+    log_writer: Any = None,
 ) -> AsyncIterator[str]:
+    if log_writer is None:
+        log_writer = NullRequestLogWriter()
+    start_time = time.perf_counter()
     response_id = response_id or f"chatcmpl-{uuid.uuid4().hex[:8]}"
     role_chunk = ChatCompletionChunk(
         id=response_id,
@@ -2418,6 +2423,7 @@ async def _stream_markitdown_chat_response(
         if not markdown:
             continue
         emitted = True
+        log_writer.write_chunk(markdown)
         content_chunk = ChatCompletionChunk(
             id=response_id,
             model=request.model,
@@ -2430,10 +2436,15 @@ async def _stream_markitdown_chat_response(
         yield f"data: {content_chunk.model_dump_json(exclude_none=True)}\n\n"
 
     if not emitted:
-        raise MarkItDownRequestError(
+        exc = MarkItDownRequestError(
             "No text or supported file content found for MarkItDown.",
             status_code=400,
         )
+        log_writer.write_error(
+            exc, partial={"total_duration": time.perf_counter() - start_time}
+        )
+        log_writer.close()
+        raise exc
 
     final_chunk = ChatCompletionChunk(
         id=response_id,
@@ -2456,6 +2467,8 @@ async def _stream_markitdown_chat_response(
         )
         yield f"data: {usage_chunk.model_dump_json(exclude_none=True)}\n\n"
 
+    log_writer.write_footer(total_duration=time.perf_counter() - start_time)
+    log_writer.close()
     yield "data: [DONE]\n\n"
 
 
@@ -2468,6 +2481,29 @@ async def _create_markitdown_chat_completion(
             status_code=404,
             detail=f"Model not found: {MARKITDOWN_MODEL_ID}",
         )
+
+    log_writer = get_request_log_writer(
+        _server_state.global_settings, messages=request.messages, model=request.model
+    )
+    log_writer.write_header(
+        request_id=(
+            (http_request.headers.get("x-request-id") if http_request else None)
+            or str(uuid.uuid4())
+        ),
+        client_host=(
+            http_request.client.host
+            if http_request is not None and http_request.client
+            else None
+        ),
+        method=http_request.method if http_request else "POST",
+        path=http_request.url.path if http_request else "/v1/chat/completions",
+        headers=dict(http_request.headers) if http_request else {},
+        model=request.model,
+        resolved_model=MARKITDOWN_MODEL_ID,
+        sampling_params={},
+        model_settings=None,
+        request_body=request.model_dump(exclude_none=True),
+    )
 
     if request.stream:
         response_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
@@ -2488,6 +2524,7 @@ async def _create_markitdown_chat_completion(
                     request,
                     markdown_chunks,
                     response_id=response_id,
+                    log_writer=log_writer,
                 ),
                 http_request=http_request,
                 keepalive_chunk=keepalive,
@@ -2497,6 +2534,7 @@ async def _create_markitdown_chat_completion(
         )
 
     async def _build_markitdown_completion():
+        start_time = time.perf_counter()
         try:
             markdown = await convert_messages_to_markdown_async(
                 request.messages,
@@ -2507,17 +2545,35 @@ async def _create_markitdown_chat_completion(
                 latest_user_only=True,
             )
         except MarkItDownRequestError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+            http_exc = HTTPException(status_code=exc.status_code, detail=exc.detail)
+            log_writer.write_error(
+                http_exc, partial={"total_duration": time.perf_counter() - start_time}
+            )
+            log_writer.close()
+            raise http_exc from exc
         except RuntimeError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+            http_exc = HTTPException(status_code=500, detail=str(exc))
+            log_writer.write_error(
+                http_exc, partial={"total_duration": time.perf_counter() - start_time}
+            )
+            log_writer.close()
+            raise http_exc from exc
 
         if not markdown:
-            raise HTTPException(
+            http_exc = HTTPException(
                 status_code=400,
                 detail="No text or supported file content found for MarkItDown.",
             )
+            log_writer.write_error(
+                http_exc, partial={"total_duration": time.perf_counter() - start_time}
+            )
+            log_writer.close()
+            raise http_exc
 
         logger.info("MarkItDown completion converted request to markdown")
+        log_writer.write_full_response(markdown)
+        log_writer.write_footer(total_duration=time.perf_counter() - start_time)
+        log_writer.close()
         return _build_markitdown_chat_response(
             request,
             markdown,
@@ -2955,6 +3011,59 @@ async def create_rerank(
 # =============================================================================
 
 
+def _effective_sampling_params_dict(
+    req_temperature: float | None,
+    req_top_p: float | None,
+    model_id: str | None,
+    *,
+    req_top_k: int | None = None,
+    req_repetition_penalty: float | None = None,
+    req_min_p: float | None = None,
+    req_presence_penalty: float | None = None,
+    req_frequency_penalty: float | None = None,
+    req_max_tokens: int | None = None,
+    req_xtc_probability: float | None = None,
+    req_xtc_threshold: float | None = None,
+) -> dict:
+    """Resolve effective sampling params as a plain dict, for request-log headers."""
+    (
+        temperature,
+        top_p,
+        top_k,
+        repetition_penalty,
+        min_p,
+        presence_penalty,
+        frequency_penalty,
+        max_tokens,
+        xtc_probability,
+        xtc_threshold,
+    ) = get_sampling_params(
+        req_temperature,
+        req_top_p,
+        model_id,
+        req_top_k=req_top_k,
+        req_repetition_penalty=req_repetition_penalty,
+        req_min_p=req_min_p,
+        req_presence_penalty=req_presence_penalty,
+        req_frequency_penalty=req_frequency_penalty,
+        req_max_tokens=req_max_tokens,
+        req_xtc_probability=req_xtc_probability,
+        req_xtc_threshold=req_xtc_threshold,
+    )
+    return {
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+        "repetition_penalty": repetition_penalty,
+        "min_p": min_p,
+        "presence_penalty": presence_penalty,
+        "frequency_penalty": frequency_penalty,
+        "max_tokens": max_tokens,
+        "xtc_probability": xtc_probability,
+        "xtc_threshold": xtc_threshold,
+    }
+
+
 @app.post("/v1/completions")
 async def create_completion(
     request: CompletionRequest,
@@ -2968,6 +3077,9 @@ async def create_completion(
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
     lease = _LLMEngineLease()
+    log_writer = get_request_log_writer(
+        _server_state.global_settings, prompt=request.prompt, model=request.model
+    )
     try:
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
@@ -2996,6 +3108,33 @@ async def create_completion(
             await engine.preflight_completion(prompt, request_id=upstream_request_id)
         await _raise_if_llm_lease_abort_requested(lease)
 
+        resolved_model = resolve_model_id(request.model) or request.model
+        model_settings = get_model_settings_for_request(request.model)
+        log_writer.write_header(
+            request_id=upstream_request_id or str(uuid.uuid4()),
+            client_host=http_request.client.host if http_request.client else None,
+            method=http_request.method,
+            path=http_request.url.path,
+            headers=dict(http_request.headers),
+            model=request.model,
+            resolved_model=resolved_model,
+            sampling_params=_effective_sampling_params_dict(
+                request.temperature,
+                request.top_p,
+                request.model,
+                req_top_k=getattr(request, "top_k", None),
+                req_repetition_penalty=getattr(request, "repetition_penalty", None),
+                req_min_p=getattr(request, "min_p", None),
+                req_presence_penalty=getattr(request, "presence_penalty", None),
+                req_frequency_penalty=getattr(request, "frequency_penalty", None),
+                req_max_tokens=request.max_tokens,
+                req_xtc_probability=getattr(request, "xtc_probability", None),
+                req_xtc_threshold=getattr(request, "xtc_threshold", None),
+            ),
+            model_settings=model_settings.to_dict() if model_settings else None,
+            request_body=request.model_dump(exclude_none=True),
+        )
+
         if request.stream:
             return StreamingResponse(
                 _release_after_stream(
@@ -3006,6 +3145,7 @@ async def create_completion(
                             request,
                             model_load_duration=model_load_duration,
                             prompt_token_ids=prompt_token_ids_by_prompt[0],
+                            log_writer=log_writer,
                         ),
                         http_request=http_request,
                         keepalive_chunk=_resolve_keepalive("openai_completion"),
@@ -3024,71 +3164,104 @@ async def create_completion(
             total_completion_tokens = 0
             total_prompt_tokens = 0
             total_cached_tokens = 0
-
-            (
-                temperature,
-                top_p,
-                top_k,
-                repetition_penalty,
-                min_p,
-                presence_penalty,
-                frequency_penalty,
-                max_tokens,
-                xtc_probability,
-                xtc_threshold,
-            ) = get_sampling_params(
-                request.temperature,
-                request.top_p,
-                request.model,
-                req_top_k=getattr(request, "top_k", None),
-                req_repetition_penalty=getattr(request, "repetition_penalty", None),
-                req_min_p=getattr(request, "min_p", None),
-                req_presence_penalty=getattr(request, "presence_penalty", None),
-                req_frequency_penalty=getattr(request, "frequency_penalty", None),
-                req_max_tokens=request.max_tokens,
-                req_xtc_probability=getattr(request, "xtc_probability", None),
-                req_xtc_threshold=getattr(request, "xtc_threshold", None),
-            )
-
-            gen_kwargs = {}
-            thinking_budget = _resolve_thinking_budget(request, request.model)
-            if thinking_budget is not None:
-                gen_kwargs["thinking_budget"] = thinking_budget
-
-            # First prompt's first-token timestamp only: later prompts start
-            # after earlier generations, so their first_token_at would count
-            # prior generation time as prefill.
             first_token_at = None
-            for i, prompt in enumerate(prompts):
-                output = await engine.generate(
-                    prompt=prompt,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    min_p=min_p,
-                    repetition_penalty=repetition_penalty,
-                    presence_penalty=presence_penalty,
-                    frequency_penalty=frequency_penalty,
-                    xtc_probability=xtc_probability,
-                    xtc_threshold=xtc_threshold,
-                    stop=request.stop,
-                    seed=request.seed,
-                    **gen_kwargs,
-                )
-                if i == 0:
-                    first_token_at = getattr(output, "first_token_at", None)
+            output = None
 
-                choices.append(
-                    CompletionChoice(
-                        index=i,
-                        text=output.text,
-                        finish_reason=output.finish_reason,
-                    )
+            try:
+                (
+                    temperature,
+                    top_p,
+                    top_k,
+                    repetition_penalty,
+                    min_p,
+                    presence_penalty,
+                    frequency_penalty,
+                    max_tokens,
+                    xtc_probability,
+                    xtc_threshold,
+                ) = get_sampling_params(
+                    request.temperature,
+                    request.top_p,
+                    request.model,
+                    req_top_k=getattr(request, "top_k", None),
+                    req_repetition_penalty=getattr(request, "repetition_penalty", None),
+                    req_min_p=getattr(request, "min_p", None),
+                    req_presence_penalty=getattr(request, "presence_penalty", None),
+                    req_frequency_penalty=getattr(request, "frequency_penalty", None),
+                    req_max_tokens=request.max_tokens,
+                    req_xtc_probability=getattr(request, "xtc_probability", None),
+                    req_xtc_threshold=getattr(request, "xtc_threshold", None),
                 )
-                total_completion_tokens += output.completion_tokens
-                total_prompt_tokens += output.prompt_tokens
-                total_cached_tokens += output.cached_tokens
+
+                gen_kwargs = {}
+                thinking_budget = _resolve_thinking_budget(request, request.model)
+                if thinking_budget is not None:
+                    gen_kwargs["thinking_budget"] = thinking_budget
+
+                # First prompt's first-token timestamp only: later prompts start
+                # after earlier generations, so their first_token_at would count
+                # prior generation time as prefill.
+                for i, prompt in enumerate(prompts):
+                    output = await engine.generate(
+                        prompt=prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        min_p=min_p,
+                        repetition_penalty=repetition_penalty,
+                        presence_penalty=presence_penalty,
+                        frequency_penalty=frequency_penalty,
+                        xtc_probability=xtc_probability,
+                        xtc_threshold=xtc_threshold,
+                        stop=request.stop,
+                        seed=request.seed,
+                        **gen_kwargs,
+                    )
+                    if i == 0:
+                        first_token_at = getattr(output, "first_token_at", None)
+
+                    choices.append(
+                        CompletionChoice(
+                            index=i,
+                            text=output.text,
+                            finish_reason=output.finish_reason,
+                        )
+                    )
+                    total_completion_tokens += output.completion_tokens
+                    total_prompt_tokens += output.prompt_tokens
+                    total_cached_tokens += output.cached_tokens
+            except Exception as exc:
+                elapsed = time.perf_counter() - start_time
+                log_writer.write_error(
+                    exc,
+                    partial={
+                        "prompt_tokens": total_prompt_tokens,
+                        "completion_tokens": total_completion_tokens,
+                        "cached_tokens": total_cached_tokens,
+                        "total_duration": elapsed,
+                        "ttft": (
+                            (first_token_at - start_time)
+                            if first_token_at is not None
+                            else None
+                        ),
+                        "arrival_time": getattr(output, "arrival_time", None),
+                        "prefill_started_at": getattr(
+                            output, "prefill_started_at", None
+                        ),
+                        "generation_started_at": getattr(
+                            output, "generation_started_at", None
+                        ),
+                        "concurrent_at_prefill_start": getattr(
+                            output, "concurrent_at_prefill_start", 0
+                        ),
+                        "concurrent_at_decode_start": getattr(
+                            output, "concurrent_at_decode_start", 0
+                        ),
+                    },
+                )
+                log_writer.close()
+                raise
 
             elapsed = time.perf_counter() - start_time
             tokens_per_sec = total_completion_tokens / elapsed if elapsed > 0 else 0
@@ -3110,6 +3283,31 @@ async def create_completion(
                 generation_duration=gen_duration,
                 model_id=resolve_model_id(request.model) or request.model,
             )
+            log_writer.write_full_response(
+                "\n\n".join(choice.text for choice in choices)
+            )
+            log_writer.write_footer(
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                cached_tokens=total_cached_tokens,
+                model_load_duration=model_load_duration,
+                ttft=(
+                    (first_token_at - start_time) if first_token_at is not None else None
+                ),
+                prefill_duration=prefill_duration,
+                generation_duration=gen_duration,
+                total_duration=elapsed,
+                arrival_time=getattr(output, "arrival_time", None),
+                prefill_started_at=getattr(output, "prefill_started_at", None),
+                generation_started_at=getattr(output, "generation_started_at", None),
+                concurrent_at_prefill_start=getattr(
+                    output, "concurrent_at_prefill_start", 0
+                ),
+                concurrent_at_decode_start=getattr(
+                    output, "concurrent_at_decode_start", 0
+                ),
+            )
+            log_writer.close()
 
             return CompletionResponse(
                 model=request.model,
@@ -3137,7 +3335,15 @@ async def create_completion(
             ),
             media_type="application/json",
         )
-    except BaseException:
+    except BaseException as exc:
+        # Reached for failures before either response path is constructed
+        # (engine load, context-window validation, preflight memory guard).
+        # Errors raised *inside* stream_completion/_build_completion write
+        # their own error+partial-footer entries and close the writer
+        # themselves; write_error/close here are safe to call either way
+        # (close() is idempotent).
+        log_writer.write_error(exc)
+        log_writer.close()
         await lease.release()
         raise
 
@@ -3193,6 +3399,9 @@ async def create_chat_completion(
         )
 
     lease = _LLMEngineLease()
+    log_writer = get_request_log_writer(
+        _server_state.global_settings, messages=request.messages, model=request.model
+    )
     try:
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
@@ -3213,6 +3422,30 @@ async def create_chat_completion(
         merged_ct_kwargs = merge_chat_template_request_kwargs(
             ms,
             request.chat_template_kwargs,
+        )
+        log_writer.write_header(
+            request_id=http_request.headers.get("x-request-id") or str(uuid.uuid4()),
+            client_host=http_request.client.host if http_request.client else None,
+            method=http_request.method,
+            path=http_request.url.path,
+            headers=dict(http_request.headers),
+            model=request.model,
+            resolved_model=resolved_model,
+            sampling_params=_effective_sampling_params_dict(
+                request.temperature,
+                request.top_p,
+                request.model,
+                req_top_k=getattr(request, "top_k", None),
+                req_repetition_penalty=getattr(request, "repetition_penalty", None),
+                req_min_p=getattr(request, "min_p", None),
+                req_presence_penalty=getattr(request, "presence_penalty", None),
+                req_frequency_penalty=getattr(request, "frequency_penalty", None),
+                req_max_tokens=request.max_tokens,
+                req_xtc_probability=getattr(request, "xtc_probability", None),
+                req_xtc_threshold=getattr(request, "xtc_threshold", None),
+            ),
+            model_settings=ms.to_dict() if ms else None,
+            request_body=request.model_dump(exclude_none=True),
         )
 
         # Extract messages - different engines need different content handling.
@@ -3525,6 +3758,7 @@ async def create_chat_completion(
                             model_load_duration=model_load_duration,
                             resolved_model=resolved_model,
                             response_id=response_id,
+                            log_writer=log_writer,
                             **chat_kwargs,
                         ),
                         http_request=http_request,
@@ -3541,7 +3775,16 @@ async def create_chat_completion(
             await _raise_if_llm_lease_abort_requested(lease)
             start_time = time.perf_counter()
 
-            output = await engine.chat(messages=messages, **chat_kwargs)
+            try:
+                output = await engine.chat(messages=messages, **chat_kwargs)
+            except Exception as exc:
+                elapsed = time.perf_counter() - start_time
+                log_writer.write_error(
+                    exc,
+                    partial={"total_duration": elapsed},
+                )
+                log_writer.close()
+                raise
 
             elapsed = time.perf_counter() - start_time
             tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
@@ -3578,6 +3821,25 @@ async def create_chat_completion(
                 prefill_duration=metric_prefill_duration,
                 generation_duration=metric_gen_duration,
                 model_id=resolved_model,
+            )
+            log_writer.write_footer(
+                prompt_tokens=output.prompt_tokens,
+                completion_tokens=output.completion_tokens,
+                cached_tokens=output.cached_tokens,
+                model_load_duration=model_load_duration,
+                ttft=ttft if ttft > 0 else None,
+                prefill_duration=metric_prefill_duration,
+                generation_duration=metric_gen_duration,
+                total_duration=elapsed,
+                arrival_time=getattr(output, "arrival_time", None),
+                prefill_started_at=getattr(output, "prefill_started_at", None),
+                generation_started_at=getattr(output, "generation_started_at", None),
+                concurrent_at_prefill_start=getattr(
+                    output, "concurrent_at_prefill_start", 0
+                ),
+                concurrent_at_decode_start=getattr(
+                    output, "concurrent_at_decode_start", 0
+                ),
             )
 
             # Separate thinking from content
@@ -3625,6 +3887,22 @@ async def create_chat_completion(
 
             finish_reason = "tool_calls" if tool_calls else output.finish_reason
 
+            response_text_parts = []
+            if cleaned_thinking:
+                response_text_parts.append(f"<think>\n{cleaned_thinking}\n</think>")
+            if cleaned_text:
+                response_text_parts.append(cleaned_text)
+            if tool_calls:
+                response_text_parts.append(
+                    "\n".join(
+                        f"[tool_call: {tc.function.name}({tc.function.arguments})]"
+                        for tc in tool_calls
+                        if tc.function
+                    )
+                )
+            log_writer.write_full_response("\n\n".join(response_text_parts))
+            log_writer.close()
+
             return ChatCompletionResponse(
                 model=request.model,
                 choices=[
@@ -3667,7 +3945,14 @@ async def create_chat_completion(
             headers=json_headers,
         )
 
-    except BaseException:
+    except BaseException as exc:
+        # See create_completion's matching except block: this covers
+        # failures before either response path is constructed, and is
+        # safe to call alongside the error/close already done inside
+        # stream_chat_completion/_build_chat_completion (close() is
+        # idempotent).
+        log_writer.write_error(exc)
+        log_writer.close()
         await lease.release()
         raise
 
@@ -4085,8 +4370,11 @@ async def stream_completion(
     request: CompletionRequest,
     model_load_duration: float = 0.0,
     prompt_token_ids: list[int] | None = None,
+    log_writer: Any = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
+    if log_writer is None:
+        log_writer = NullRequestLogWriter()
     start_time = time.perf_counter()
     first_token_time = None
     last_output = None
@@ -4150,6 +4438,7 @@ async def stream_completion(
             if pending_think_prefix_strip and chunk_text:
                 chunk_text = _strip_synthetic_think_prefix(chunk_text, think_tag)
                 pending_think_prefix_strip = False
+            log_writer.write_chunk(chunk_text)
 
             data = {
                 "id": f"cmpl-{uuid.uuid4().hex[:8]}",
@@ -4169,6 +4458,31 @@ async def stream_completion(
             yield f"data: {json.dumps(data)}\n\n"
     except Exception as e:
         logger.error(f"Error during completion streaming: {e}")
+        elapsed = time.perf_counter() - start_time
+        log_writer.write_error(
+            e,
+            partial={
+                "prompt_tokens": getattr(last_output, "prompt_tokens", 0) or 0,
+                "completion_tokens": getattr(last_output, "completion_tokens", 0) or 0,
+                "cached_tokens": getattr(last_output, "cached_tokens", 0) or 0,
+                "total_duration": elapsed,
+                "ttft": (
+                    (first_token_time - start_time) if first_token_time else None
+                ),
+                "arrival_time": getattr(last_output, "arrival_time", None),
+                "prefill_started_at": getattr(last_output, "prefill_started_at", None),
+                "generation_started_at": getattr(
+                    last_output, "generation_started_at", None
+                ),
+                "concurrent_at_prefill_start": getattr(
+                    last_output, "concurrent_at_prefill_start", 0
+                ),
+                "concurrent_at_decode_start": getattr(
+                    last_output, "concurrent_at_decode_start", 0
+                ),
+            },
+        )
+        log_writer.close()
         error_data = {"error": {"message": str(e), "type": "server_error"}}
         yield f"data: {json.dumps(error_data)}\n\n"
         yield "data: [DONE]\n\n"
@@ -4197,6 +4511,25 @@ async def stream_completion(
             prefill_duration=metric_prefill_duration,
             generation_duration=metric_gen_duration,
             model_id=resolve_model_id(request.model) or request.model,
+        )
+        log_writer.write_footer(
+            prompt_tokens=last_output.prompt_tokens,
+            completion_tokens=last_output.completion_tokens,
+            cached_tokens=last_output.cached_tokens,
+            model_load_duration=model_load_duration,
+            ttft=ttft,
+            prefill_duration=metric_prefill_duration,
+            generation_duration=metric_gen_duration,
+            total_duration=total_duration,
+            arrival_time=getattr(last_output, "arrival_time", None),
+            prefill_started_at=getattr(last_output, "prefill_started_at", None),
+            generation_started_at=getattr(last_output, "generation_started_at", None),
+            concurrent_at_prefill_start=getattr(
+                last_output, "concurrent_at_prefill_start", 0
+            ),
+            concurrent_at_decode_start=getattr(
+                last_output, "concurrent_at_decode_start", 0
+            ),
         )
         speed_duration = total_duration if is_diffusion else gen_duration
         tokens_per_sec = (
@@ -4254,6 +4587,7 @@ async def stream_completion(
             }
             yield f"data: {json.dumps(usage_data)}\n\n"
 
+    log_writer.close()
     yield "data: [DONE]\n\n"
 
 
@@ -4329,6 +4663,7 @@ async def stream_chat_completion(
     model_load_duration: float = 0.0,
     resolved_model: Optional[str] = None,
     response_id: Optional[str] = None,
+    log_writer: Any = None,
     **kwargs,
 ) -> AsyncIterator[str]:
     """Stream chat completion response.
@@ -4337,6 +4672,8 @@ async def stream_chat_completion(
     completion parses tool calls from accumulated text and emits them
     as structured tool_calls chunks (OpenAI streaming format).
     """
+    if log_writer is None:
+        log_writer = NullRequestLogWriter()
     start_time = time.perf_counter()
     first_token_time = None
     last_output = None
@@ -4393,6 +4730,7 @@ async def stream_chat_completion(
             last_output = output
             if output.new_text:
                 accumulated_text += output.new_text
+                log_writer.write_chunk(output.new_text)
 
             if stream_content and output.new_text:
                 thinking_delta, content_delta = thinking_parser.feed(output.new_text)
@@ -4437,6 +4775,31 @@ async def stream_chat_completion(
                         yield f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
     except Exception as e:
         logger.error(f"Error during chat streaming: {e}")
+        elapsed = time.perf_counter() - start_time
+        log_writer.write_error(
+            e,
+            partial={
+                "prompt_tokens": getattr(last_output, "prompt_tokens", 0) or 0,
+                "completion_tokens": getattr(last_output, "completion_tokens", 0) or 0,
+                "cached_tokens": getattr(last_output, "cached_tokens", 0) or 0,
+                "total_duration": elapsed,
+                "ttft": (
+                    (first_token_time - start_time) if first_token_time else None
+                ),
+                "arrival_time": getattr(last_output, "arrival_time", None),
+                "prefill_started_at": getattr(last_output, "prefill_started_at", None),
+                "generation_started_at": getattr(
+                    last_output, "generation_started_at", None
+                ),
+                "concurrent_at_prefill_start": getattr(
+                    last_output, "concurrent_at_prefill_start", 0
+                ),
+                "concurrent_at_decode_start": getattr(
+                    last_output, "concurrent_at_decode_start", 0
+                ),
+            },
+        )
+        log_writer.close()
         error_data = {"error": {"message": str(e), "type": "server_error"}}
         yield f"data: {json.dumps(error_data)}\n\n"
         yield "data: [DONE]\n\n"
@@ -4648,6 +5011,25 @@ async def stream_chat_completion(
             generation_duration=metric_gen_duration,
             model_id=resolved_model or request.model,
         )
+        log_writer.write_footer(
+            prompt_tokens=last_output.prompt_tokens,
+            completion_tokens=last_output.completion_tokens,
+            cached_tokens=last_output.cached_tokens,
+            model_load_duration=model_load_duration,
+            ttft=ttft,
+            prefill_duration=metric_prefill_duration,
+            generation_duration=metric_gen_duration,
+            total_duration=total_duration,
+            arrival_time=getattr(last_output, "arrival_time", None),
+            prefill_started_at=getattr(last_output, "prefill_started_at", None),
+            generation_started_at=getattr(last_output, "generation_started_at", None),
+            concurrent_at_prefill_start=getattr(
+                last_output, "concurrent_at_prefill_start", 0
+            ),
+            concurrent_at_decode_start=getattr(
+                last_output, "concurrent_at_decode_start", 0
+            ),
+        )
         speed_duration = total_duration if is_diffusion else gen_duration
         tokens_per_sec = (
             last_output.completion_tokens / speed_duration if speed_duration > 0 else 0
@@ -4704,6 +5086,7 @@ async def stream_chat_completion(
             )
             yield f"data: {usage_chunk.model_dump_json(exclude_none=True)}\n\n"
 
+    log_writer.close()
     yield "data: [DONE]\n\n"
 
 

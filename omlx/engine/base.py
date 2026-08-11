@@ -93,6 +93,13 @@ class GenerationOutput:
     generated_at: Optional[float] = None
     generated_until: Optional[float] = None
     first_token_at: Optional[float] = None
+    # Queue-wait / concurrency instrumentation, passed through from the
+    # scheduler's internal RequestOutput (REQUEST_LOGGING.md).
+    arrival_time: Optional[float] = None
+    prefill_started_at: Optional[float] = None
+    generation_started_at: Optional[float] = None
+    concurrent_at_prefill_start: int = 0
+    concurrent_at_decode_start: int = 0
 
 
 class BaseEngine(ABC):

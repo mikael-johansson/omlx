@@ -4323,6 +4323,9 @@ class Scheduler:
             request.batch_uid = uid
             request.status = RequestStatus.RUNNING
             request.generation_started_at = now
+            request.concurrent_at_decode_start = self._concurrent_others_excluding(
+                request
+            )
             request.last_activity_at = now
             self.running[request.request_id] = request
             scheduled.append(request)
@@ -4431,6 +4434,8 @@ class Scheduler:
                         finished=True,
                         finish_reason="error",
                         error=str(e),
+                        arrival_time=request.arrival_time,
+                        prefill_started_at=request.prefill_started_at,
                     )
                 )
                 continue
@@ -7518,6 +7523,22 @@ class Scheduler:
         """Return requests already occupying scheduler capacity."""
         return len(self.running) + len(self.prefilling)
 
+    def _concurrent_others_excluding(self, request: "Request") -> int:
+        """Count admitted requests other than ``request`` (REQUEST_LOGGING.md).
+
+        Used at decode-start to record how many *other* requests were
+        already active. ``request`` may or may not already be counted in
+        ``self.running``/``self.prefilling`` depending on the call site
+        (e.g. it's still present in the not-yet-reassigned
+        ``self.prefilling`` snapshot mid-way through
+        ``_process_chunked_prefill_step``), so check both explicitly rather
+        than assuming a fixed offset.
+        """
+        count = len(self.running) + len(self.prefilling)
+        if request.request_id in self.running or request in self.prefilling:
+            count -= 1
+        return max(0, count)
+
     def _preflight_memory_check(
         self, request: "Request"
     ) -> "_PreflightRejection | None":
@@ -8048,6 +8069,14 @@ class Scheduler:
                 break
 
             request = self.waiting.popleft()
+            # Queue-wait instrumentation (REQUEST_LOGGING.md): this is the
+            # single point where a request leaves ``self.waiting`` and
+            # begins active processing, so it's the only place
+            # ``prefill_started_at`` needs to be set. ``admitted`` above was
+            # snapshotted before this request joined running/prefilling, so
+            # it reflects how many *other* requests were already active.
+            request.prefill_started_at = time.monotonic()
+            request.concurrent_at_prefill_start = admitted
             self._cache_freshness_waits.pop(request.request_id, None)
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
@@ -8406,6 +8435,8 @@ class Scheduler:
                                 finished=True,
                                 finish_reason="error",
                                 error=str(e),
+                                arrival_time=request.arrival_time,
+                                prefill_started_at=request.prefill_started_at,
                             )
                         )
                         continue
@@ -8488,6 +8519,8 @@ class Scheduler:
                             finished=True,
                             finish_reason="error",
                             error=str(e),
+                            arrival_time=request.arrival_time,
+                            prefill_started_at=request.prefill_started_at,
                         )
                     )
                     continue
@@ -8547,6 +8580,9 @@ class Scheduler:
                     request.batch_uid = vlm_mtp_uid
                     request.status = RequestStatus.RUNNING
                     request.generation_started_at = now
+                    request.concurrent_at_decode_start = (
+                        self._concurrent_others_excluding(request)
+                    )
                     request.last_activity_at = now
                     self.running[request.request_id] = request
                     scheduled.append(request)
@@ -8594,6 +8630,9 @@ class Scheduler:
                 request.batch_uid = uid
                 request.status = RequestStatus.RUNNING
                 request.generation_started_at = now
+                request.concurrent_at_decode_start = self._concurrent_others_excluding(
+                    request
+                )
                 request.last_activity_at = now
                 self.running[request.request_id] = request
                 scheduled.append(request)
@@ -8763,6 +8802,11 @@ class Scheduler:
                 generated_at=output_generated_at,
                 generated_until=output_generated_at,
                 cached_tokens=request.cached_tokens,
+                arrival_time=request.arrival_time,
+                prefill_started_at=request.prefill_started_at,
+                generation_started_at=request.generation_started_at,
+                concurrent_at_prefill_start=request.concurrent_at_prefill_start,
+                concurrent_at_decode_start=request.concurrent_at_decode_start,
             )
 
             if not is_finished:
