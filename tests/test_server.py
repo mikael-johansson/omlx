@@ -18,6 +18,7 @@ from omlx.server import (
     EngineType,
     SamplingDefaults,
     ServerState,
+    _can_stream_internally,
     _format_generation_speed_for_log,
     _reject_diffusion_structured_outputs,
     _reset_boundary_snapshots_for_server,
@@ -65,6 +66,37 @@ class TestBoundarySnapshotLifecycle:
             _reset_boundary_snapshots_for_server()
 
         assert stale_dir.exists()
+
+
+class TestCanStreamInternally:
+    """Non-streaming HTTP requests consume engine.stream_generate()/
+    stream_chat() internally (REQUEST_LOGGING.md: every token must reach
+    the request log even when the client didn't ask for stream=true) —
+    except for DFlashEngine with an active output parser, where streaming's
+    cumulative text diverges from the non-streaming call's."""
+
+    def test_plain_engine_is_safe(self):
+        engine = type("FakeBatchedEngine", (), {})()
+        assert _can_stream_internally(engine) is True
+
+    def test_engine_without_parser_flag_defaults_safe(self):
+        # has_active_output_parser is DFlashEngine-only; any other engine
+        # (batched, VLM) simply doesn't have the attribute.
+        engine = type("FakeVLMEngine", (), {})()
+        assert not hasattr(engine, "has_active_output_parser")
+        assert _can_stream_internally(engine) is True
+
+    def test_dflash_without_active_parser_is_safe(self):
+        engine = type(
+            "FakeDFlashEngine", (), {"has_active_output_parser": False}
+        )()
+        assert _can_stream_internally(engine) is True
+
+    def test_dflash_with_active_parser_is_unsafe(self):
+        engine = type(
+            "FakeDFlashEngine", (), {"has_active_output_parser": True}
+        )()
+        assert _can_stream_internally(engine) is False
 
 
 class TestDiffusionStructuredOutputGuard:

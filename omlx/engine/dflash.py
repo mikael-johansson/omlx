@@ -792,6 +792,21 @@ class DFlashEngine(BaseEngine):
     def supports_multimodal_fallback(self) -> bool:
         return self._fallback_engine_type == "vlm"
 
+    @property
+    def has_active_output_parser(self) -> bool:
+        """Whether an output-parser session (Harmony/gpt-oss, Gemma4, etc.)
+        is active for this engine.
+
+        When true, ``generate()``/``chat()`` accumulate cumulative text from
+        ``parser_session.process_token(...).visible_text`` (final-channel
+        text only), while ``stream_generate()``/``stream_chat()`` instead
+        yield each chunk's raw ``stream_text`` delta (includes
+        channel/thinking markup). The two are not equivalent — callers must
+        not substitute the streamed result for the non-streaming call when
+        this is true.
+        """
+        return self._output_parser_factory is not None
+
     _MULTIMODAL_TYPES = frozenset({"image", "image_url", "input_image"})
 
     @staticmethod

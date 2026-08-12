@@ -58,6 +58,38 @@ class MockGenerationOutput:
     cached_tokens: int = 0
 
 
+def _single_chunk_stream(output: MockGenerationOutput, record_into: Optional[list] = None):
+    """Wrap one MockGenerationOutput as a single-chunk async generator.
+
+    _build_completion/_build_chat_completion consume stream_generate()/
+    stream_chat() internally even for non-streaming requests (every token
+    must reach the request log, REQUEST_LOGGING.md) — tests that used to
+    patch generate()/chat() with a fixed return value need the equivalent
+    fake streaming method instead. A single finished=True chunk carrying
+    the full text is the streaming equivalent of one atomic result.
+
+    If ``record_into`` is given, the kwargs passed to the returned function
+    are appended to it (mirrors what an AsyncMock's call_args would give
+    you for the non-streaming call).
+    """
+
+    async def _stream(*args, **kwargs):
+        if record_into is not None:
+            record_into.append(kwargs)
+        yield MockGenerationOutput(
+            text=output.text,
+            new_text=output.text,
+            prompt_tokens=output.prompt_tokens,
+            completion_tokens=output.completion_tokens,
+            finish_reason=output.finish_reason,
+            finished=output.finished,
+            tool_calls=output.tool_calls,
+            cached_tokens=output.cached_tokens,
+        )
+
+    return _stream
+
+
 class MockEmbeddingEngineImpl(EmbeddingEngine):
     """Mock embedding engine for testing that inherits from EmbeddingEngine."""
 
@@ -840,8 +872,8 @@ class TestCompletionEndpoint:
         self, client, mock_llm_engine
     ):
         """Non-streaming completion responses should expose cached token counts."""
-        mock_llm_engine.generate = AsyncMock(
-            return_value=MockGenerationOutput(
+        mock_llm_engine.stream_generate = _single_chunk_stream(
+            MockGenerationOutput(
                 text="Generated response.",
                 prompt_tokens=2215,
                 completion_tokens=5,
@@ -866,8 +898,10 @@ class TestCompletionEndpoint:
         engine. Regression for #1825: the field was absent from
         CompletionRequest, so Pydantic dropped it and it never reached
         generate()."""
-        mock_llm_engine.generate = AsyncMock(
-            return_value=MockGenerationOutput(text="Generated response.")
+        captured_calls = []
+        mock_llm_engine.stream_generate = _single_chunk_stream(
+            MockGenerationOutput(text="Generated response."),
+            record_into=captured_calls,
         )
 
         response = client.post(
@@ -880,7 +914,7 @@ class TestCompletionEndpoint:
         )
 
         assert response.status_code == 200
-        assert mock_llm_engine.generate.call_args.kwargs["thinking_budget"] == 300
+        assert captured_calls[0]["thinking_budget"] == 300
 
     def test_completion_streaming_forwards_thinking_budget(
         self, client, mock_llm_engine
@@ -930,8 +964,10 @@ class TestCompletionEndpoint:
                     thinking_budget_tokens=256,
                 )
 
-        mock_llm_engine.generate = AsyncMock(
-            return_value=MockGenerationOutput(text="Generated response.")
+        captured_calls = []
+        mock_llm_engine.stream_generate = _single_chunk_stream(
+            MockGenerationOutput(text="Generated response."),
+            record_into=captured_calls,
         )
 
         original_settings_manager = _server_state.settings_manager
@@ -948,7 +984,7 @@ class TestCompletionEndpoint:
             _server_state.settings_manager = original_settings_manager
 
         assert response.status_code == 200
-        assert mock_llm_engine.generate.call_args.kwargs["thinking_budget"] == 256
+        assert captured_calls[0]["thinking_budget"] == 256
 
 
 class TestChatCompletionEndpoint:
@@ -1023,8 +1059,8 @@ class TestChatCompletionEndpoint:
         self, client, mock_llm_engine
     ):
         """Non-streaming chat responses should expose cached token counts."""
-        mock_llm_engine.chat = AsyncMock(
-            return_value=MockGenerationOutput(
+        mock_llm_engine.stream_chat = _single_chunk_stream(
+            MockGenerationOutput(
                 text="Chat response.",
                 prompt_tokens=2215,
                 completion_tokens=5,
@@ -1050,8 +1086,8 @@ class TestChatCompletionEndpoint:
         self, client, mock_llm_engine
     ):
         """Thinking-only tool calls should become structured tool_calls without leaked markup."""
-        mock_llm_engine.chat = AsyncMock(
-            return_value=MockGenerationOutput(
+        mock_llm_engine.stream_chat = _single_chunk_stream(
+            MockGenerationOutput(
                 text=(
                     "<think>Need to inspect first."
                     '<tool_call>{"name":"get_weather","arguments":{"city":"SF"}}</tool_call>'
@@ -1164,19 +1200,21 @@ class TestChatCompletionEndpoint:
             recorded_count_tools.append(tools)
             return 1
 
-        async def chat(messages, **kwargs):
+        async def stream_chat(messages, **kwargs):
             recorded_chat_kwargs.append(kwargs)
-            return MockGenerationOutput(
+            yield MockGenerationOutput(
                 text="Plain response.",
+                new_text="Plain response.",
                 prompt_tokens=1,
                 completion_tokens=1,
                 finish_reason="stop",
+                finished=True,
             )
 
         original_mcp_manager = _server_state.mcp_manager
         manager = RecordingMCPManager()
         mock_llm_engine.count_chat_tokens = count_chat_tokens
-        mock_llm_engine.chat = chat
+        mock_llm_engine.stream_chat = stream_chat
 
         payload = {
             "model": "test-model",
@@ -1204,6 +1242,143 @@ class TestChatCompletionEndpoint:
             assert manager.calls == []
             assert recorded_count_tools == [None]
             assert "tools" not in recorded_chat_kwargs[0]
+
+
+class TestNonStreamingRequestLogging:
+    """Non-streaming /v1/completions and /v1/chat/completions must consume
+    stream_generate()/stream_chat() internally (not generate()/chat()), so
+    every token still reaches the request log in real time even when the
+    client didn't ask for stream=true (REQUEST_LOGGING.md)."""
+
+    @pytest.fixture
+    def logging_enabled(self, tmp_path):
+        from omlx.server import _server_state
+        from omlx.settings import GlobalSettings
+
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.logging.request_logging_enabled = True
+        original = _server_state.global_settings
+        _server_state.global_settings = settings
+        yield tmp_path
+        _server_state.global_settings = original
+
+    def test_non_streaming_completion_writes_chunks_not_full_response(
+        self, client, mock_llm_engine, logging_enabled
+    ):
+        calls = []
+
+        async def stream_generate(prompt, **kwargs):
+            yield MockGenerationOutput(text="Hel", new_text="Hel", finished=False)
+            calls.append("chunk")
+            yield MockGenerationOutput(
+                text="Hello world",
+                new_text="lo world",
+                finished=True,
+                finish_reason="stop",
+                prompt_tokens=3,
+                completion_tokens=2,
+            )
+            calls.append("chunk")
+
+        mock_llm_engine.stream_generate = stream_generate
+
+        response = client.post(
+            "/v1/completions",
+            json={"model": "test-model", "prompt": "Hi", "stream": False},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["text"] == "Hello world"
+        assert len(calls) == 2  # both chunks were actually consumed
+
+        [log_file] = list((logging_enabled / "logs" / "requests").glob("*.log"))
+        content = log_file.read_text()
+        assert "=== RESPONSE (streaming) ===" in content
+        assert "Hello world" in content
+        # generate() was never called; only stream_generate() should have run.
+        assert not hasattr(mock_llm_engine.generate, "call_count")
+
+    def test_non_streaming_chat_writes_chunks_not_full_response(
+        self, client, mock_llm_engine, logging_enabled
+    ):
+        calls = []
+
+        async def stream_chat(messages, **kwargs):
+            yield MockGenerationOutput(text="Hi", new_text="Hi", finished=False)
+            calls.append("chunk")
+            yield MockGenerationOutput(
+                text="Hi there",
+                new_text=" there",
+                finished=True,
+                finish_reason="stop",
+                prompt_tokens=3,
+                completion_tokens=2,
+            )
+            calls.append("chunk")
+
+        mock_llm_engine.stream_chat = stream_chat
+
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": False,
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "Hi there"
+        assert len(calls) == 2
+
+        [log_file] = list((logging_enabled / "logs" / "requests").glob("*.log"))
+        content = log_file.read_text()
+        assert "=== RESPONSE (streaming) ===" in content
+        assert "Hi there" in content
+
+    def test_non_streaming_chat_error_leaves_partial_tokens_in_log(
+        self, client, mock_llm_engine, logging_enabled
+    ):
+        """A mid-generation failure must still leave real partial token
+        counts in the log (not zeroed out by a later error marker) — the
+        exact bug this whole feature exists to catch."""
+
+        async def stream_chat(messages, **kwargs):
+            yield MockGenerationOutput(
+                text="Partial",
+                new_text="Partial",
+                finished=False,
+                prompt_tokens=5,
+                completion_tokens=3,
+            )
+            raise RuntimeError("Request aborted: process memory limit exceeded")
+
+        mock_llm_engine.stream_chat = stream_chat
+
+        # The initial 200 status is already sent by the time _build_chat_
+        # completion starts consuming stream_chat() (StreamingResponse), so
+        # a failure here can't turn into a clean 500 — it surfaces as a raw
+        # exception through body streaming, same as production behavior
+        # without exception middleware (the response is left truncated for
+        # the real client). The request log is what makes this diagnosable.
+        with pytest.raises(RuntimeError, match="process memory limit exceeded"):
+            client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "test-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": False,
+                },
+            )
+
+        [log_file] = list((logging_enabled / "logs" / "requests").glob("*.log"))
+        content = log_file.read_text()
+        assert "Partial" in content
+        assert "=== ERROR ===" in content
+        assert "=== PERFORMANCE (partial) ===" in content
+        partial_section = content.split("=== PERFORMANCE (partial) ===")[1]
+        assert "completion_tokens: 3" in partial_section
+        assert "prompt_tokens: 5" in partial_section
 
 
 class TestAnthropicMessagesEndpoint:
@@ -1873,8 +2048,8 @@ class TestJsonOutputParsing:
         """Markdown-wrapped JSON should be parsed when response_format=json_object."""
         import json
 
-        mock_llm_engine.chat = AsyncMock(
-            return_value=MockGenerationOutput(
+        mock_llm_engine.stream_chat = _single_chunk_stream(
+            MockGenerationOutput(
                 text='```json\n{"name": "test", "age": 25}\n```',
                 prompt_tokens=10,
                 completion_tokens=8,
@@ -1902,8 +2077,8 @@ class TestJsonOutputParsing:
         """Already-clean JSON should pass through without corruption."""
         import json
 
-        mock_llm_engine.chat = AsyncMock(
-            return_value=MockGenerationOutput(
+        mock_llm_engine.stream_chat = _single_chunk_stream(
+            MockGenerationOutput(
                 text='{"key": "value"}',
                 prompt_tokens=10,
                 completion_tokens=5,

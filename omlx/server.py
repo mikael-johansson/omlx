@@ -3086,6 +3086,27 @@ def _effective_sampling_params_dict(
     }
 
 
+def _can_stream_internally(engine: BaseEngine) -> bool:
+    """Whether it's safe to consume engine.stream_generate()/stream_chat()
+    and use the final chunk in place of engine.generate()/chat()'s return
+    value.
+
+    Used so non-streaming HTTP requests (``stream: false``) still get every
+    generated token written to the request log in real time via
+    ``log_writer.write_chunk()`` — otherwise a request that gets cancelled
+    or hits the memory guard mid-generation leaves no trace in the log of
+    what was actually produced (REQUEST_LOGGING.md).
+
+    Unsafe only for DFlashEngine with an active output parser (Harmony,
+    Gemma4, DeepSeek-V4 tool-call models): its streaming path accumulates
+    raw parser stream_text deltas (includes channel/thinking markup) while
+    its non-streaming path accumulates parser-finalized visible_text, so
+    the two diverge. Every other engine (batched, VLM) builds identical
+    cumulative text whether streamed or not.
+    """
+    return not getattr(engine, "has_active_output_parser", False)
+
+
 @app.post("/v1/completions")
 async def create_completion(
     request: CompletionRequest,
@@ -3193,6 +3214,13 @@ async def create_completion(
             total_cached_tokens = 0
             first_token_at = None
             output = None
+            # Set only inside the streaming branch, and only when a chunk
+            # actually carries token counts — see stream_completion for why
+            # this must be tracked separately from output (the engine's
+            # final "abort" RequestOutput on a memory-guard kill carries
+            # error info but zero token counts, and would otherwise
+            # overwrite the last real chunk's counts).
+            output_with_tokens = None
 
             try:
                 (
@@ -3225,28 +3253,73 @@ async def create_completion(
                 if thinking_budget is not None:
                     gen_kwargs["thinking_budget"] = thinking_budget
 
+                # Stream internally even though the client asked for a single
+                # JSON response, so every generated token still reaches the
+                # request log in real time via log_writer.write_chunk() — a
+                # request that gets cancelled or hits the memory guard
+                # mid-generation would otherwise leave no trace of what was
+                # actually produced. See _can_stream_internally for the one
+                # engine/config combination where this isn't safe.
+                stream_internally = _can_stream_internally(engine)
+
                 # First prompt's first-token timestamp only: later prompts start
                 # after earlier generations, so their first_token_at would count
                 # prior generation time as prefill.
                 for i, prompt in enumerate(prompts):
-                    output = await engine.generate(
-                        prompt=prompt,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        top_p=top_p,
-                        top_k=top_k,
-                        min_p=min_p,
-                        repetition_penalty=repetition_penalty,
-                        presence_penalty=presence_penalty,
-                        frequency_penalty=frequency_penalty,
-                        xtc_probability=xtc_probability,
-                        xtc_threshold=xtc_threshold,
-                        stop=request.stop,
-                        seed=request.seed,
-                        **gen_kwargs,
-                    )
-                    if i == 0:
-                        first_token_at = getattr(output, "first_token_at", None)
+                    output_with_tokens = None
+                    if stream_internally:
+                        output = None
+                        async for chunk in engine.stream_generate(
+                            prompt=prompt,
+                            max_tokens=max_tokens,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            min_p=min_p,
+                            repetition_penalty=repetition_penalty,
+                            presence_penalty=presence_penalty,
+                            frequency_penalty=frequency_penalty,
+                            xtc_probability=xtc_probability,
+                            xtc_threshold=xtc_threshold,
+                            stop=request.stop,
+                            seed=request.seed,
+                            **gen_kwargs,
+                        ):
+                            if chunk.new_text:
+                                log_writer.write_chunk(chunk.new_text)
+                                if i == 0 and first_token_at is None:
+                                    first_token_at = time.perf_counter()
+                            output = chunk
+                            if getattr(chunk, "completion_tokens", 0) or getattr(
+                                chunk, "prompt_tokens", 0
+                            ):
+                                output_with_tokens = chunk
+                        if output_with_tokens is not None:
+                            output = output_with_tokens
+                        if output is None:
+                            raise RuntimeError(
+                                f"No output received from engine.stream_generate "
+                                f"for prompt {i}"
+                            )
+                    else:
+                        output = await engine.generate(
+                            prompt=prompt,
+                            max_tokens=max_tokens,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            min_p=min_p,
+                            repetition_penalty=repetition_penalty,
+                            presence_penalty=presence_penalty,
+                            frequency_penalty=frequency_penalty,
+                            xtc_probability=xtc_probability,
+                            xtc_threshold=xtc_threshold,
+                            stop=request.stop,
+                            seed=request.seed,
+                            **gen_kwargs,
+                        )
+                        if i == 0:
+                            first_token_at = getattr(output, "first_token_at", None)
 
                     choices.append(
                         CompletionChoice(
@@ -3265,30 +3338,49 @@ async def create_completion(
                 # explicitly or a mid-generation disconnect silently skips
                 # both the response and the error/partial-footer log entry.
                 elapsed = time.perf_counter() - start_time
+                # total_*_tokens only reflect prompts that fully completed
+                # before this one; output_with_tokens (if set) is the
+                # currently-failing prompt's partial cumulative progress.
+                partial_prompt_tokens = total_prompt_tokens
+                partial_completion_tokens = total_completion_tokens
+                partial_cached_tokens = total_cached_tokens
+                if output_with_tokens is not None:
+                    partial_prompt_tokens += (
+                        getattr(output_with_tokens, "prompt_tokens", 0) or 0
+                    )
+                    partial_completion_tokens += (
+                        getattr(output_with_tokens, "completion_tokens", 0) or 0
+                    )
+                    partial_cached_tokens += (
+                        getattr(output_with_tokens, "cached_tokens", 0) or 0
+                    )
+                concurrency_source = output_with_tokens or output
                 log_writer.write_error(
                     exc,
                     partial={
-                        "prompt_tokens": total_prompt_tokens,
-                        "completion_tokens": total_completion_tokens,
-                        "cached_tokens": total_cached_tokens,
+                        "prompt_tokens": partial_prompt_tokens,
+                        "completion_tokens": partial_completion_tokens,
+                        "cached_tokens": partial_cached_tokens,
                         "total_duration": elapsed,
                         "ttft": (
                             (first_token_at - start_time)
                             if first_token_at is not None
                             else None
                         ),
-                        "arrival_time": getattr(output, "arrival_time", None),
+                        "arrival_time": getattr(
+                            concurrency_source, "arrival_time", None
+                        ),
                         "prefill_started_at": getattr(
-                            output, "prefill_started_at", None
+                            concurrency_source, "prefill_started_at", None
                         ),
                         "generation_started_at": getattr(
-                            output, "generation_started_at", None
+                            concurrency_source, "generation_started_at", None
                         ),
                         "concurrent_at_prefill_start": getattr(
-                            output, "concurrent_at_prefill_start", 0
+                            concurrency_source, "concurrent_at_prefill_start", 0
                         ),
                         "concurrent_at_decode_start": getattr(
-                            output, "concurrent_at_decode_start", 0
+                            concurrency_source, "concurrent_at_decode_start", 0
                         ),
                     },
                 )
@@ -3315,9 +3407,12 @@ async def create_completion(
                 generation_duration=gen_duration,
                 model_id=resolve_model_id(request.model) or request.model,
             )
-            log_writer.write_full_response(
-                "\n\n".join(choice.text for choice in choices)
-            )
+            if not stream_internally:
+                # Streamed branch already wrote every token via write_chunk;
+                # writing the full text again here would duplicate it.
+                log_writer.write_full_response(
+                    "\n\n".join(choice.text for choice in choices)
+                )
             log_writer.write_footer(
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,
@@ -3811,17 +3906,79 @@ async def create_chat_completion(
         async def _build_chat_completion():
             await _raise_if_llm_lease_abort_requested(lease)
             start_time = time.perf_counter()
+            first_token_at = None
+            output = None
+            # See _build_completion for why this is tracked separately from
+            # output (the memory guard's final "abort" RequestOutput on a
+            # kill carries error info but zero token counts).
+            output_with_tokens = None
+            # Stream internally even though the client asked for a single
+            # JSON response, so every generated token still reaches the
+            # request log in real time via log_writer.write_chunk(). See
+            # _can_stream_internally for the one engine/config combination
+            # where this isn't safe.
+            stream_internally = _can_stream_internally(engine)
 
             try:
-                output = await engine.chat(messages=messages, **chat_kwargs)
+                if stream_internally:
+                    async for chunk in engine.stream_chat(
+                        messages=messages, **chat_kwargs
+                    ):
+                        if chunk.new_text:
+                            log_writer.write_chunk(chunk.new_text)
+                            if first_token_at is None:
+                                first_token_at = time.perf_counter()
+                        output = chunk
+                        if getattr(chunk, "completion_tokens", 0) or getattr(
+                            chunk, "prompt_tokens", 0
+                        ):
+                            output_with_tokens = chunk
+                    if output_with_tokens is not None:
+                        output = output_with_tokens
+                    if output is None:
+                        raise RuntimeError("No output received from engine.stream_chat")
+                else:
+                    output = await engine.chat(messages=messages, **chat_kwargs)
+                    first_token_at = getattr(output, "first_token_at", None)
             except (Exception, asyncio.CancelledError) as exc:
-                # See create_completion._build_completion for why
-                # CancelledError must be caught explicitly (client
-                # disconnect during _with_json_keepalive's disconnect poll).
+                # CancelledError (client disconnected, request cancelled by
+                # _with_json_keepalive's disconnect poll) is a BaseException
+                # in Python 3.8+, not an Exception — it must be caught
+                # explicitly or a mid-generation disconnect silently skips
+                # both the response and the error/partial-footer log entry.
                 elapsed = time.perf_counter() - start_time
+                partial_output = output_with_tokens or output
                 log_writer.write_error(
                     exc,
-                    partial={"total_duration": elapsed},
+                    partial={
+                        "prompt_tokens": getattr(partial_output, "prompt_tokens", 0)
+                        or 0,
+                        "completion_tokens": getattr(
+                            partial_output, "completion_tokens", 0
+                        )
+                        or 0,
+                        "cached_tokens": getattr(partial_output, "cached_tokens", 0)
+                        or 0,
+                        "total_duration": elapsed,
+                        "ttft": (
+                            (first_token_at - start_time)
+                            if first_token_at is not None
+                            else None
+                        ),
+                        "arrival_time": getattr(partial_output, "arrival_time", None),
+                        "prefill_started_at": getattr(
+                            partial_output, "prefill_started_at", None
+                        ),
+                        "generation_started_at": getattr(
+                            partial_output, "generation_started_at", None
+                        ),
+                        "concurrent_at_prefill_start": getattr(
+                            partial_output, "concurrent_at_prefill_start", 0
+                        ),
+                        "concurrent_at_decode_start": getattr(
+                            partial_output, "concurrent_at_decode_start", 0
+                        ),
+                    },
                 )
                 log_writer.close()
                 raise
@@ -3840,7 +3997,6 @@ async def create_chat_completion(
                 f"finish_reason={output.finish_reason}, max_tokens={max_tokens}, "
                 f"request_max_tokens={request.max_tokens}"
             )
-            first_token_at = getattr(output, "first_token_at", None)
             ttft = (
                 (first_token_at - start_time)
                 if first_token_at is not None
@@ -3940,7 +4096,10 @@ async def create_chat_completion(
                         if tc.function
                     )
                 )
-            log_writer.write_full_response("\n\n".join(response_text_parts))
+            if not stream_internally:
+                # Streamed branch already wrote every token via write_chunk;
+                # writing the full text again here would duplicate it.
+                log_writer.write_full_response("\n\n".join(response_text_parts))
             log_writer.close()
 
             return ChatCompletionResponse(
@@ -4418,24 +4577,32 @@ async def stream_completion(
     start_time = time.perf_counter()
     first_token_time = None
     last_output = None
+    # Separate from last_output: the engine emits a final zero-token "abort"
+    # RequestOutput (error set, no token counts) when a request is killed by
+    # the memory guard mid-generation, and that output is yielded like any
+    # other chunk before the error is raised on the next iteration (see
+    # engine_core._raise_request_output_error). Blindly using last_output
+    # for partial metrics would report 0 tokens even after a long real
+    # generation. Track the last output that actually carried token data
+    # separately so the partial footer reflects what was really generated.
+    last_output_with_tokens = None
 
     def _partial_metrics(elapsed: float) -> dict:
+        source = last_output_with_tokens or last_output
         return {
-            "prompt_tokens": getattr(last_output, "prompt_tokens", 0) or 0,
-            "completion_tokens": getattr(last_output, "completion_tokens", 0) or 0,
-            "cached_tokens": getattr(last_output, "cached_tokens", 0) or 0,
+            "prompt_tokens": getattr(source, "prompt_tokens", 0) or 0,
+            "completion_tokens": getattr(source, "completion_tokens", 0) or 0,
+            "cached_tokens": getattr(source, "cached_tokens", 0) or 0,
             "total_duration": elapsed,
             "ttft": (first_token_time - start_time) if first_token_time else None,
-            "arrival_time": getattr(last_output, "arrival_time", None),
-            "prefill_started_at": getattr(last_output, "prefill_started_at", None),
-            "generation_started_at": getattr(
-                last_output, "generation_started_at", None
-            ),
+            "arrival_time": getattr(source, "arrival_time", None),
+            "prefill_started_at": getattr(source, "prefill_started_at", None),
+            "generation_started_at": getattr(source, "generation_started_at", None),
             "concurrent_at_prefill_start": getattr(
-                last_output, "concurrent_at_prefill_start", 0
+                source, "concurrent_at_prefill_start", 0
             ),
             "concurrent_at_decode_start": getattr(
-                last_output, "concurrent_at_decode_start", 0
+                source, "concurrent_at_decode_start", 0
             ),
         }
 
@@ -4494,6 +4661,10 @@ async def stream_completion(
             if first_token_time is None and output.new_text:
                 first_token_time = time.perf_counter()
             last_output = output
+            if getattr(output, "completion_tokens", 0) or getattr(
+                output, "prompt_tokens", 0
+            ):
+                last_output_with_tokens = output
 
             chunk_text = output.new_text
             if pending_think_prefix_strip and chunk_text:
@@ -4728,27 +4899,31 @@ async def stream_chat_completion(
     start_time = time.perf_counter()
     first_token_time = None
     last_output = None
+    # See stream_completion for why this is tracked separately from
+    # last_output: the memory guard's final "abort" RequestOutput carries
+    # error info but zero token counts, and is yielded like a normal chunk
+    # before the error is raised on the next iteration.
+    last_output_with_tokens = None
     accumulated_text = ""
     has_tools = bool(kwargs.get("tools"))
     start_in_thinking = False
 
     def _partial_metrics(elapsed: float) -> dict:
+        source = last_output_with_tokens or last_output
         return {
-            "prompt_tokens": getattr(last_output, "prompt_tokens", 0) or 0,
-            "completion_tokens": getattr(last_output, "completion_tokens", 0) or 0,
-            "cached_tokens": getattr(last_output, "cached_tokens", 0) or 0,
+            "prompt_tokens": getattr(source, "prompt_tokens", 0) or 0,
+            "completion_tokens": getattr(source, "completion_tokens", 0) or 0,
+            "cached_tokens": getattr(source, "cached_tokens", 0) or 0,
             "total_duration": elapsed,
             "ttft": (first_token_time - start_time) if first_token_time else None,
-            "arrival_time": getattr(last_output, "arrival_time", None),
-            "prefill_started_at": getattr(last_output, "prefill_started_at", None),
-            "generation_started_at": getattr(
-                last_output, "generation_started_at", None
-            ),
+            "arrival_time": getattr(source, "arrival_time", None),
+            "prefill_started_at": getattr(source, "prefill_started_at", None),
+            "generation_started_at": getattr(source, "generation_started_at", None),
             "concurrent_at_prefill_start": getattr(
-                last_output, "concurrent_at_prefill_start", 0
+                source, "concurrent_at_prefill_start", 0
             ),
             "concurrent_at_decode_start": getattr(
-                last_output, "concurrent_at_decode_start", 0
+                source, "concurrent_at_decode_start", 0
             ),
         }
 
@@ -4800,6 +4975,10 @@ async def stream_chat_completion(
             if first_token_time is None and output.new_text:
                 first_token_time = time.perf_counter()
             last_output = output
+            if getattr(output, "completion_tokens", 0) or getattr(
+                output, "prompt_tokens", 0
+            ):
+                last_output_with_tokens = output
             if output.new_text:
                 accumulated_text += output.new_text
                 log_writer.write_chunk(output.new_text)
